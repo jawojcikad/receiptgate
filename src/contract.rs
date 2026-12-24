@@ -935,6 +935,13 @@ required_files = []
 # [requires.pinned_hashes]
 # "receiptgate.toml" = "sha256:..."
 
+[sandbox]
+# Set isolate = true to enforce Linux bwrap user/mount/net/pid namespaces automatically
+isolate = false
+allow_network = false
+# ro_binds = ["~/.cargo", "~/.rustup"]
+# allow_env = ["PATH", "LANG", "TERM"]
+
 [budget]
 # Hard compute & memory scarcity guards measured directly via Linux wait4/rusage
 max_wall_ms = 60000
@@ -945,7 +952,7 @@ allow_exit_codes = [0]
 # allow_write_globs = ["src/**", "tests/**"]
 deny_write_globs = ["receiptgate.toml", ".github/**"]
 max_files_deleted = 10
-# Kernel boundary enforcement (enable with --trace):
+# Kernel boundary enforcement (native Linux x86_64 ptrace by default, or --isolate):
 # deny_network = true
 # deny_exec = ["curl", "wget", "nc"]
 # deny_external_writes = true
@@ -954,6 +961,16 @@ max_files_deleted = 10
 # [[ensures.artifact_budgets]]
 # path = "target/release/mybin"
 # max_bytes = 2097152
+
+# Optional native ELF64 binary inspection (zero external tools):
+# [[ensures.elf_checks]]
+# path = "target/release/mybin"
+# expected_arch = "x86_64"
+# require_stripped = true
+# deny_rwx_segments = true
+# deny_exec_stack = true
+# allow_needed_libs = ["libc.so.6", "libgcc_s.so.1", "libm.so.6"]
+# deny_needed_libs = ["libpython*", "libnode*", "libv8*"]
 
 # Deterministic external verification oracles (run outside agent authority):
 # [[oracle]]

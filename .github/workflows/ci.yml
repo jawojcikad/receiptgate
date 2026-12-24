@@ -1,0 +1,56 @@
+name: CI & Self-Attestation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-and-dogfood:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Lint (clippy -D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit & ptrace regression tests
+        run: cargo test
+
+      - name: Build stripped LTO release binary
+        run: cargo build --release && ls -lh target/release/receiptgate
+
+      - name: Dogfood ReceiptGate on itself (native ptrace + ELF64 oracle + Ed25519)
+        run: |
+          ./target/release/receiptgate keygen --out-dir /tmp/ci-keys --name ci
+          ./target/release/receiptgate run \
+            --contract receiptgate.toml \
+            --sign-key /tmp/ci-keys/ci.priv \
+            --trace \
+            --out /tmp/ci.receipt.json \
+            --summary-md /tmp/ci.receipt.md \
+            -- ./target/release/receiptgate --version
+
+      - name: Verify signed receipt offline & check live workspace/binary drift
+        run: |
+          ./target/release/receiptgate verify /tmp/ci.receipt.json \
+            --pubkey /tmp/ci-keys/ci.pub \
+            --contract receiptgate.toml \
+            --check-workspace .
+
+      - name: Deterministic replay verification
+        run: |
+          ./target/release/receiptgate replay /tmp/ci.receipt.json \
+            --pubkey /tmp/ci-keys/ci.pub \
+            --contract receiptgate.toml \
+            --workspace .
+
+      - name: Publish Release Receipt to Job Summary
+        if: always() && hashFiles('/tmp/ci.receipt.md') != ''
+        run: cat /tmp/ci.receipt.md >> "$GITHUB_STEP_SUMMARY"

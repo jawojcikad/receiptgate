@@ -41,6 +41,7 @@ fn main() -> ExitCode {
         "keygen" => cmd_keygen(&args[1..]),
         "run" => cmd_run(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
+        "replay" => cmd_replay(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
         "--version" | "-V" => {
             println!("receiptgate {}", env!("CARGO_PKG_VERSION"));
@@ -96,6 +97,19 @@ SUBCOMMANDS:
         Offline cryptographic verification of hash chain, verdict integrity,
         Ed25519 attestation, pinned contract hash, and optional live workspace/artifact drift.
         Fails closed if receipt verdict is FAIL unless --allow-fail is passed.
+
+    replay <receipt.json> --pubkey <path> [OPTIONS]
+        Re-execute an attested receipt's command and verify deterministic reproducibility
+        (exit code, stdout SHA-256, post-tree Merkle root, artifacts, ELF hashes, and oracles).
+        Fails closed unless --pubkey verifies the receipt (or --unsafe-allow-unsigned is passed).
+        Options:
+          --pubkey <path>          Required Ed25519 public key that signed <receipt.json>
+          --contract <path>        Pin contract SHA-256 and re-run its oracles
+          --workspace <dir>        Workspace directory to replay inside (default: current dir)
+          --isolate                Force Linux bwrap namespace isolation during replay
+          --allow-pre-drift        Allow replay even if current pre-tree differs from original
+          --strict-oracle-stdout   Require byte-exact stdout on all oracles (not only differential ones)
+          --unsafe-allow-unsigned  Explicitly allow replaying an unsigned receipt (NOT recommended)
 
     diff <receipt_a.json> <receipt_b.json>
         Compare two receipts side-by-side (Peak RSS KiB, wall/CPU ms, stdout digest, diff).
@@ -554,6 +568,265 @@ fn cmd_verify(args: &[String]) -> Result<u8, String> {
             Ok(2)
         }
     }
+}
+
+fn cmd_replay(args: &[String]) -> Result<u8, String> {
+    if args.is_empty() {
+        return Err("replay requires <receipt.json>".into());
+    }
+    let receipt_path = PathBuf::from(&args[0]);
+    let mut pubkey: Option<PathBuf> = None;
+    let mut contract_path: Option<PathBuf> = None;
+    let mut workspace = env::current_dir().map_err(|e| format!("cwd error: {}", e))?;
+    let mut force_isolate = false;
+    let mut allow_pre_drift = false;
+    let mut strict_oracle_stdout = false;
+    let mut unsafe_allow_unsigned = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pubkey" => {
+                i += 1;
+                pubkey = Some(PathBuf::from(args.get(i).ok_or("--pubkey requires a path")?));
+            }
+            "--contract" => {
+                i += 1;
+                contract_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--contract requires a path")?,
+                ));
+            }
+            "--workspace" => {
+                i += 1;
+                workspace = PathBuf::from(args.get(i).ok_or("--workspace requires a dir")?);
+            }
+            "--isolate" => force_isolate = true,
+            "--allow-pre-drift" => allow_pre_drift = true,
+            "--strict-oracle-stdout" => strict_oracle_stdout = true,
+            "--unsafe-allow-unsigned" => unsafe_allow_unsigned = true,
+            flag => return Err(format!("unknown flag for replay: {}", flag)),
+        }
+        i += 1;
+    }
+
+    if pubkey.is_none() && !unsafe_allow_unsigned {
+        return Err(
+            "FAIL-CLOSED: replay executes the command recorded in the receipt and requires --pubkey <path> (or --unsafe-allow-unsigned)"
+                .into(),
+        );
+    }
+
+    let raw = fs::read_to_string(&receipt_path)
+        .map_err(|e| format!("failed to read {}: {}", receipt_path.display(), e))?;
+    let orig: ReceiptEnvelope = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid receipt JSON {}: {}", receipt_path.display(), e))?;
+
+    // 1. Verify receipt authenticity & contract pinning BEFORE executing anything
+    if let Err(errs) = verify_receipt(
+        &orig,
+        pubkey.as_deref(),
+        contract_path.as_deref(),
+        None,
+        false,
+    ) {
+        eprintln!("REPLAY ABORTED: original receipt failed verification:");
+        for e in errs {
+            eprintln!("  [!] {}", e);
+        }
+        return Ok(2);
+    }
+
+    let workspace = fs::canonicalize(&workspace)
+        .map_err(|e| format!("invalid workspace {}: {}", workspace.display(), e))?;
+    let p = &orig.payload;
+
+    // 2. Check pre-state reproducibility
+    let live_pre = snapshot_workspace(&workspace, &p.ignore_globs)?;
+    let mut mismatches = Vec::new();
+    let mut matches = Vec::new();
+
+    if live_pre.merkle_root_sha256 != p.pre_snapshot.merkle_root_sha256 {
+        let msg = format!(
+            "pre_tree_sha256 mismatch: live={} vs original={}",
+            short_hex(&live_pre.merkle_root_sha256, 16),
+            short_hex(&p.pre_snapshot.merkle_root_sha256, 16)
+        );
+        if !allow_pre_drift {
+            eprintln!("REPLAY ABORTED: {} (pass --allow-pre-drift to override)", msg);
+            return Ok(2);
+        }
+        mismatches.push(msg);
+    } else {
+        matches.push(format!(
+            "pre_tree_sha256 matched ({})",
+            short_hex(&live_pre.merkle_root_sha256, 16)
+        ));
+    }
+
+    let loaded_contract = match &contract_path {
+        Some(cp) => Some(Contract::load(cp)?.0),
+        None => None,
+    };
+
+    // 3. Re-execute command (preserving isolation if requested or used in original)
+    let use_isolate = force_isolate || p.sandbox.is_some();
+    let exec_argv = if use_isolate {
+        let sb_spec = loaded_contract
+            .as_ref()
+            .map(|c| c.sandbox.clone())
+            .unwrap_or_default();
+        let deny_net = p
+            .sandbox
+            .as_ref()
+            .map(|s| s.unshare_net)
+            .unwrap_or(true);
+        let (wrapped, _) = wrap_with_bwrap(&p.execution.argv, &workspace, &sb_spec, deny_net, None)?;
+        wrapped
+    } else {
+        p.execution.argv.clone()
+    };
+
+    let timeout = loaded_contract.as_ref().and_then(|c| c.budget.max_wall_ms);
+    let replay_outcome = run_measured(&exec_argv, &workspace, timeout, false)?;
+    let live_post = snapshot_workspace(&workspace, &p.ignore_globs)?;
+
+    // 4. Compare deterministic outputs
+    if replay_outcome.exit_code == p.execution.exit_code {
+        matches.push(format!("exit_code matched ({:?})", replay_outcome.exit_code));
+    } else {
+        mismatches.push(format!(
+            "exit_code diverged: original={:?}, replay={:?}",
+            p.execution.exit_code, replay_outcome.exit_code
+        ));
+    }
+
+    if replay_outcome.stdout.sha256 == p.execution.stdout.sha256 {
+        matches.push(format!(
+            "stdout sha256 matched ({})",
+            short_hex(&replay_outcome.stdout.sha256, 16)
+        ));
+    } else {
+        mismatches.push(format!(
+            "stdout sha256 diverged: original={}, replay={}",
+            short_hex(&p.execution.stdout.sha256, 16),
+            short_hex(&replay_outcome.stdout.sha256, 16)
+        ));
+    }
+
+    if live_post.merkle_root_sha256 == p.post_snapshot.merkle_root_sha256 {
+        matches.push(format!(
+            "post_tree_sha256 matched ({})",
+            short_hex(&live_post.merkle_root_sha256, 16)
+        ));
+    } else {
+        mismatches.push(format!(
+            "post_tree_sha256 diverged: original={}, replay={}",
+            short_hex(&p.post_snapshot.merkle_root_sha256, 16),
+            short_hex(&live_post.merkle_root_sha256, 16)
+        ));
+    }
+
+    for art in &p.artifacts {
+        if let Some(ref orig_h) = art.sha256 {
+            match snapshot::safe_workspace_existing_file(&workspace, &art.path)
+                .and_then(|fp| crypto::sha256_file(&fp).map_err(|e| e.to_string()))
+            {
+                Ok(h) if &h == orig_h => {
+                    matches.push(format!("artifact '{}' sha256 matched", art.path));
+                }
+                Ok(h) => mismatches.push(format!(
+                    "artifact '{}' diverged: original={}, replay={}",
+                    art.path,
+                    short_hex(orig_h, 16),
+                    short_hex(&h, 16)
+                )),
+                Err(e) => mismatches.push(format!("artifact '{}' error: {}", art.path, e)),
+            }
+        }
+    }
+
+    for elf in &p.elf_reports {
+        match snapshot::safe_workspace_existing_file(&workspace, &elf.path)
+            .and_then(|fp| crypto::sha256_file(&fp).map_err(|e| e.to_string()))
+        {
+            Ok(h) if h == elf.sha256 => {
+                matches.push(format!("ELF '{}' sha256 matched", elf.path));
+            }
+            Ok(h) => mismatches.push(format!(
+                "ELF '{}' diverged: original={}, replay={}",
+                elf.path,
+                short_hex(&elf.sha256, 16),
+                short_hex(&h, 16)
+            )),
+            Err(e) => mismatches.push(format!("ELF '{}' error: {}", elf.path, e)),
+        }
+    }
+
+    if let Some(ref contract) = loaded_contract {
+        let (replay_oracles, _) = run_oracles(contract, &workspace)?;
+        for orig_o in &p.oracles {
+            match replay_oracles.iter().find(|ro| ro.name == orig_o.name) {
+                Some(ro) => {
+                    let stdout_required = strict_oracle_stdout || orig_o.matched_oracle.is_some();
+                    let stdout_same = ro.outcome.stdout.sha256 == orig_o.outcome.stdout.sha256;
+                    let status_same = ro.passed == orig_o.passed
+                        && ro.outcome.exit_code == orig_o.outcome.exit_code;
+                    if status_same && (!stdout_required || stdout_same) {
+                        matches.push(format!(
+                            "oracle '{}' reproduced (passed={}, stdout={})",
+                            orig_o.name,
+                            ro.passed,
+                            if stdout_same { "identical" } else { "non-deterministic" }
+                        ));
+                    } else {
+                        mismatches.push(format!(
+                            "oracle '{}' diverged (passed: {}->{}, exit: {:?}->{:?}, stdout: {}->{})",
+                            orig_o.name,
+                            orig_o.passed,
+                            ro.passed,
+                            orig_o.outcome.exit_code,
+                            ro.outcome.exit_code,
+                            short_hex(&orig_o.outcome.stdout.sha256, 12),
+                            short_hex(&ro.outcome.stdout.sha256, 12)
+                        ));
+                    }
+                }
+                None => mismatches.push(format!(
+                    "oracle '{}' missing in contract during replay",
+                    orig_o.name
+                )),
+            }
+        }
+    }
+
+    let ok = mismatches.is_empty();
+    println!(
+        "\n================ ReceiptGate Replay: {} ================",
+        if ok { "REPRODUCED" } else { "DIVERGED" }
+    );
+    println!(
+        "Original : {} ({}/{}) | wall={}ms | rss={} KiB",
+        short_hex(&orig.receipt_sha256, 16),
+        p.host_os,
+        p.host_arch,
+        p.execution.rusage.wall_ms,
+        p.execution.rusage.peak_rss_kb
+    );
+    println!(
+        "Replay   : {}/{} | wall={}ms | rss={} KiB",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        replay_outcome.rusage.wall_ms,
+        replay_outcome.rusage.peak_rss_kb
+    );
+    for m in &matches {
+        println!("  [+] {}", m);
+    }
+    for e in &mismatches {
+        println!("  [!] {}", e);
+    }
+
+    if ok { Ok(0) } else { Ok(2) }
 }
 
 fn cmd_diff(args: &[String]) -> Result<u8, String> {

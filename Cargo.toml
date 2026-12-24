@@ -1,6 +1,6 @@
 [package]
 name = "receiptgate"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Close-to-the-metal execution contracts, kernel resource guards, and cryptographically signed replay receipts."
 license = "MIT"
