@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileEntry {
@@ -50,7 +50,8 @@ pub struct TreeDiff {
 
 impl TreeDiff {
     pub fn all_changed_paths(&self) -> Vec<&str> {
-        let mut out = Vec::with_capacity(self.added.len() + self.modified.len() + self.deleted.len());
+        let mut out =
+            Vec::with_capacity(self.added.len() + self.modified.len() + self.deleted.len());
         for a in &self.added {
             out.push(a.path.as_str());
         }
@@ -62,6 +63,34 @@ impl TreeDiff {
         }
         out
     }
+}
+
+/// Safely resolves a relative path inside `workspace`, rejecting absolute paths and `..` escapes.
+pub fn safe_workspace_join(workspace: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() {
+        return Err("path cannot be empty".to_string());
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return Err(format!(
+            "path '{}' must be relative to workspace, not absolute",
+            rel
+        ));
+    }
+    let mut clean = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!("path '{}' cannot contain '..' traversal", rel));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("path '{}' must be relative to workspace", rel));
+            }
+        }
+    }
+    Ok(workspace.join(clean))
 }
 
 pub fn default_ignore_globs() -> Vec<String> {
@@ -97,17 +126,18 @@ pub fn snapshot_workspace(root: &Path, ignore_patterns: &[String]) -> Result<Tre
         .map_err(|e| format!("failed to snapshot workspace {}: {}", root.display(), e))?;
 
     let mut total_bytes: u64 = 0;
+    // Unambiguous length-prefixed canonical manifest (immune to newlines/nulls in filenames)
     let mut manifest = String::new();
     for (rel, entry) in &files {
         total_bytes = total_bytes.saturating_add(entry.bytes);
-        manifest.push_str(rel);
-        manifest.push('\0');
-        manifest.push_str(&entry.sha256);
-        manifest.push('\0');
-        manifest.push_str(&entry.bytes.to_string());
-        manifest.push('\0');
-        manifest.push(if entry.executable { 'x' } else { '-' });
-        manifest.push('\n');
+        manifest.push_str(&format!(
+            "{}:{}|{}|{}|{}\n",
+            rel.len(),
+            rel,
+            entry.sha256,
+            entry.bytes,
+            if entry.executable { 'x' } else { '-' }
+        ));
     }
 
     let merkle_root_sha256 = sha256_bytes(manifest.as_bytes());
@@ -168,6 +198,44 @@ fn walk_dir(
     Ok(())
 }
 
+pub fn compute_diff_sha256(
+    added: &[AddedOrDeletedFile],
+    modified: &[ModifiedFile],
+    deleted: &[AddedOrDeletedFile],
+) -> String {
+    let mut canonical = String::new();
+    for a in added {
+        canonical.push_str(&format!(
+            "A:{}:{}|{}|{}\n",
+            a.path.len(),
+            a.path,
+            a.sha256,
+            a.bytes
+        ));
+    }
+    for m in modified {
+        canonical.push_str(&format!(
+            "M:{}:{}|{}|{}|{}|{}\n",
+            m.path.len(),
+            m.path,
+            m.before_sha256,
+            m.after_sha256,
+            m.before_bytes,
+            m.after_bytes
+        ));
+    }
+    for d in deleted {
+        canonical.push_str(&format!(
+            "D:{}:{}|{}|{}\n",
+            d.path.len(),
+            d.path,
+            d.sha256,
+            d.bytes
+        ));
+    }
+    sha256_bytes(canonical.as_bytes())
+}
+
 pub fn diff_snapshots(before: &TreeSnapshot, after: &TreeSnapshot) -> TreeDiff {
     let mut added = Vec::new();
     let mut modified = Vec::new();
@@ -186,8 +254,9 @@ pub fn diff_snapshots(before: &TreeSnapshot, after: &TreeSnapshot) -> TreeDiff {
             }
             Some(before_entry) => {
                 if before_entry != after_entry {
-                    let delta = before_entry.bytes.abs_diff(after_entry.bytes).max(1);
-                    total_changed_bytes = total_changed_bytes.saturating_add(delta);
+                    // Count max(before, after) so same-length overwrites cannot evade byte caps
+                    let impact = before_entry.bytes.max(after_entry.bytes).max(1);
+                    total_changed_bytes = total_changed_bytes.saturating_add(impact);
                     modified.push(ModifiedFile {
                         path: path.clone(),
                         before_sha256: before_entry.sha256.clone(),
@@ -211,20 +280,7 @@ pub fn diff_snapshots(before: &TreeSnapshot, after: &TreeSnapshot) -> TreeDiff {
         }
     }
 
-    let mut canonical = String::new();
-    for a in &added {
-        canonical.push_str(&format!("A\t{}\t{}\t{}\n", a.path, a.sha256, a.bytes));
-    }
-    for m in &modified {
-        canonical.push_str(&format!(
-            "M\t{}\t{}\t{}\t{}\t{}\n",
-            m.path, m.before_sha256, m.after_sha256, m.before_bytes, m.after_bytes
-        ));
-    }
-    for d in &deleted {
-        canonical.push_str(&format!("D\t{}\t{}\t{}\n", d.path, d.sha256, d.bytes));
-    }
-    let diff_sha256 = sha256_bytes(canonical.as_bytes());
+    let diff_sha256 = compute_diff_sha256(&added, &modified, &deleted);
 
     TreeDiff {
         added,

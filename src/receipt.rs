@@ -1,8 +1,13 @@
 use crate::contract::{ArtifactMeasurement, CheckResult, Contract, OracleResult};
-use crate::crypto::{load_verifying_key, sha256_bytes, sha256_file, sign_message, verify_signature};
+use crate::crypto::{
+    load_verifying_key, sha256_bytes, sha256_file, short_hex, sign_receipt_hash,
+    verify_receipt_signature,
+};
 use crate::runner::ExecOutcome;
-use crate::snapshot::{TreeDiff, TreeSnapshot, snapshot_workspace};
-use crate::trace::SyscallAudit;
+use crate::snapshot::{
+    TreeDiff, TreeSnapshot, compute_diff_sha256, safe_workspace_join, snapshot_workspace,
+};
+use crate::trace::{SyscallAudit, compute_audit_sha256};
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -126,7 +131,7 @@ pub fn build_receipt(
     let receipt_sha256 = sha256_bytes(&canonical_payload);
 
     let attestation = signing_key.map(|sk| {
-        let (public_key_hex, signature_hex) = sign_message(sk, receipt_sha256.as_bytes());
+        let (public_key_hex, signature_hex) = sign_receipt_hash(sk, &receipt_sha256);
         Attestation {
             algorithm: "ed25519".to_string(),
             public_key_hex,
@@ -145,6 +150,7 @@ pub fn verify_receipt(
     envelope: &ReceiptEnvelope,
     pubkey_path: Option<&Path>,
     check_workspace: Option<&Path>,
+    allow_fail_verdict: bool,
 ) -> Result<Vec<String>, Vec<String>> {
     let mut notes = Vec::new();
     let mut errors = Vec::new();
@@ -166,13 +172,16 @@ pub fn verify_receipt(
                     envelope.receipt_sha256, computed
                 ));
             } else {
-                notes.push(format!("receipt_sha256 verified ({})", &computed[..16]));
+                notes.push(format!(
+                    "receipt_sha256 verified ({})",
+                    short_hex(&computed, 16)
+                ));
             }
         }
         Err(e) => errors.push(format!("failed to serialize payload for verification: {}", e)),
     }
 
-    // 2. Recompute intermediate chain links
+    // 2. Recompute intermediate chain links from underlying data (not just field equality!)
     let p = &envelope.payload;
     if p.chain.pre_tree_sha256 != p.pre_snapshot.merkle_root_sha256 {
         errors.push("chain.pre_tree_sha256 mismatch".into());
@@ -180,8 +189,15 @@ pub fn verify_receipt(
     if p.chain.post_tree_sha256 != p.post_snapshot.merkle_root_sha256 {
         errors.push("chain.post_tree_sha256 mismatch".into());
     }
-    if p.chain.tree_diff_sha256 != p.tree_diff.diff_sha256 {
-        errors.push("chain.tree_diff_sha256 mismatch".into());
+    let recomputed_diff_hash = compute_diff_sha256(
+        &p.tree_diff.added,
+        &p.tree_diff.modified,
+        &p.tree_diff.deleted,
+    );
+    if recomputed_diff_hash != p.tree_diff.diff_sha256
+        || p.chain.tree_diff_sha256 != recomputed_diff_hash
+    {
+        errors.push("tree_diff.diff_sha256 / chain.tree_diff_sha256 recomputation mismatch".into());
     }
     if let Ok(b) = serde_json::to_vec(&p.execution) {
         if sha256_bytes(&b) != p.chain.execution_sha256 {
@@ -193,15 +209,34 @@ pub fn verify_receipt(
             errors.push("chain.oracles_sha256 mismatch".into());
         }
     }
-    let expected_audit_hash = p.syscall_audit.as_ref().map(|a| a.audit_sha256.clone());
-    if p.chain.syscall_audit_sha256 != expected_audit_hash {
-        errors.push("chain.syscall_audit_sha256 mismatch".into());
+    match &p.syscall_audit {
+        Some(audit) => {
+            let recomputed_audit_hash = compute_audit_sha256(
+                &audit.execs,
+                &audit.network_connects,
+                &audit.external_writes,
+                audit.total_events,
+            );
+            if recomputed_audit_hash != audit.audit_sha256
+                || p.chain.syscall_audit_sha256.as_deref() != Some(recomputed_audit_hash.as_str())
+            {
+                errors.push(
+                    "syscall_audit.audit_sha256 / chain.syscall_audit_sha256 recomputation mismatch"
+                        .into(),
+                );
+            }
+        }
+        None => {
+            if p.chain.syscall_audit_sha256.is_some() {
+                errors.push("chain.syscall_audit_sha256 present without syscall_audit".into());
+            }
+        }
     }
     if errors.is_empty() {
-        notes.push("all 7 hash-chain links intact".into());
+        notes.push("all 7 hash-chain links recomputed and intact".into());
     }
 
-    // 3. Verify verdict matches checks
+    // 3. Verify verdict matches checks AND enforce PASS unless --allow-fail
     let expected_verdict = if p.checks.iter().all(|c| c.passed) {
         "PASS"
     } else {
@@ -212,6 +247,11 @@ pub fn verify_receipt(
             "forged verdict: claimed '{}', checks evaluate to '{}'",
             p.verdict, expected_verdict
         ));
+    } else if p.verdict != "PASS" && !allow_fail_verdict {
+        errors.push(format!(
+            "receipt verdict is '{}' (pass --allow-fail to accept authentic FAIL receipts)",
+            p.verdict
+        ));
     } else {
         notes.push(format!(
             "verdict '{}' consistent with {}/{} checks",
@@ -221,45 +261,51 @@ pub fn verify_receipt(
         ));
     }
 
-    // 4. Verify Ed25519 signature
+    // 4. Verify Ed25519 signature + algorithm
     match (&envelope.attestation, pubkey_path) {
         (Some(att), Some(pk_path)) => {
-            match load_verifying_key(pk_path) {
-                Ok(expected_vk) => {
-                    let expected_hex = hex::encode(expected_vk.to_bytes());
-                    if expected_hex != att.public_key_hex {
-                        errors.push(format!(
-                            "public key mismatch: receipt signed by {}, expected {}",
-                            &att.public_key_hex[..16],
-                            &expected_hex[..16]
-                        ));
-                    } else if let Err(e) = verify_signature(
-                        &att.public_key_hex,
-                        &att.signature_hex,
-                        envelope.receipt_sha256.as_bytes(),
-                    ) {
-                        errors.push(e);
-                    } else {
-                        notes.push(format!(
-                            "Ed25519 signature valid for pinned pubkey ({})",
-                            &expected_hex[..16]
-                        ));
+            if att.algorithm != "ed25519" {
+                errors.push(format!("unsupported attestation algorithm '{}'", att.algorithm));
+            } else {
+                match load_verifying_key(pk_path) {
+                    Ok(expected_vk) => {
+                        let expected_hex = hex::encode(expected_vk.to_bytes());
+                        if expected_hex != att.public_key_hex {
+                            errors.push(format!(
+                                "public key mismatch: receipt signed by {}, expected {}",
+                                short_hex(&att.public_key_hex, 16),
+                                short_hex(&expected_hex, 16)
+                            ));
+                        } else if let Err(e) = verify_receipt_signature(
+                            &att.public_key_hex,
+                            &att.signature_hex,
+                            &envelope.receipt_sha256,
+                        ) {
+                            errors.push(e);
+                        } else {
+                            notes.push(format!(
+                                "Ed25519 signature valid for pinned pubkey ({})",
+                                short_hex(&expected_hex, 16)
+                            ));
+                        }
                     }
+                    Err(e) => errors.push(e),
                 }
-                Err(e) => errors.push(e),
             }
         }
         (Some(att), None) => {
-            if let Err(e) = verify_signature(
+            if att.algorithm != "ed25519" {
+                errors.push(format!("unsupported attestation algorithm '{}'", att.algorithm));
+            } else if let Err(e) = verify_receipt_signature(
                 &att.public_key_hex,
                 &att.signature_hex,
-                envelope.receipt_sha256.as_bytes(),
+                &envelope.receipt_sha256,
             ) {
                 errors.push(e);
             } else {
                 notes.push(format!(
                     "Ed25519 self-contained signature valid (signer {})",
-                    &att.public_key_hex[..16]
+                    short_hex(&att.public_key_hex, 16)
                 ));
             }
         }
@@ -278,8 +324,8 @@ pub fn verify_receipt(
                 if live.merkle_root_sha256 != p.post_snapshot.merkle_root_sha256 {
                     errors.push(format!(
                         "workspace drift detected: live merkle {} != attested post_tree {}",
-                        &live.merkle_root_sha256[..16],
-                        &p.post_snapshot.merkle_root_sha256[..16]
+                        short_hex(&live.merkle_root_sha256, 16),
+                        short_hex(&p.post_snapshot.merkle_root_sha256, 16)
                     ));
                 } else {
                     notes.push("live workspace matches attested post_tree_sha256".into());
@@ -290,20 +336,22 @@ pub fn verify_receipt(
 
         for art in &p.artifacts {
             if let Some(ref expected_hash) = art.sha256 {
-                let full = ws.join(&art.path);
-                match sha256_file(&full) {
-                    Ok(actual) if &actual == expected_hash => {
-                        notes.push(format!("artifact '{}' sha256 verified", art.path));
-                    }
-                    Ok(actual) => {
-                        errors.push(format!(
-                            "artifact '{}' hash drift: expected {}, got {}",
-                            art.path,
-                            &expected_hash[..16],
-                            &actual[..16]
-                        ));
-                    }
-                    Err(e) => errors.push(format!("artifact '{}' unreadable: {}", art.path, e)),
+                match safe_workspace_join(ws, &art.path) {
+                    Ok(full) => match sha256_file(&full) {
+                        Ok(actual) if &actual == expected_hash => {
+                            notes.push(format!("artifact '{}' sha256 verified", art.path));
+                        }
+                        Ok(actual) => {
+                            errors.push(format!(
+                                "artifact '{}' hash drift: expected {}, got {}",
+                                art.path,
+                                short_hex(expected_hash, 16),
+                                short_hex(&actual, 16)
+                            ));
+                        }
+                        Err(e) => errors.push(format!("artifact '{}' unreadable: {}", art.path, e)),
+                    },
+                    Err(e) => errors.push(format!("invalid artifact path '{}': {}", art.path, e)),
                 }
             }
         }
@@ -322,30 +370,57 @@ pub fn render_markdown_summary(env: &ReceiptEnvelope) -> String {
     let mut md = String::new();
 
     md.push_str(&format!("# ReceiptGate Release Receipt — `{}`\n\n", p.verdict));
-    md.push_str(&format!("- **Contract:** `{}` (`sha256:{}...`)\n", p.contract_name, &p.chain.contract_sha256[..16]));
+    md.push_str(&format!(
+        "- **Contract:** `{}` (`sha256:{}...`)\n",
+        p.contract_name,
+        short_hex(&p.chain.contract_sha256, 16)
+    ));
     md.push_str(&format!("- **Receipt Hash:** `sha256:{}`\n", env.receipt_sha256));
     match &env.attestation {
-        Some(att) => md.push_str(&format!("- **Attestation:** `ed25519` signed by `{}...`\n", &att.public_key_hex[..16])),
+        Some(att) => md.push_str(&format!(
+            "- **Attestation:** `{}` signed by `{}...`\n",
+            att.algorithm,
+            short_hex(&att.public_key_hex, 16)
+        )),
         None => md.push_str("- **Attestation:** unsigned\n"),
     }
     md.push_str(&format!("- **Command:** `{}`\n", p.execution.argv.join(" ")));
-    md.push_str(&format!("- **Host:** `{}/{}` | **Timestamp:** `{}`\n\n", p.host_os, p.host_arch, p.timestamp_unix_s));
+    md.push_str(&format!(
+        "- **Host:** `{}/{}` | **Timestamp:** `{}`\n\n",
+        p.host_os, p.host_arch, p.timestamp_unix_s
+    ));
 
     md.push_str("## Kernel Resource Footprint (`wait4/rusage`)\n\n");
     md.push_str("| Metric | Value |\n| :--- | ---: |\n");
-    md.push_str(&format!("| Exit Code | `{:?}` (timed_out: `{}`) |\n", p.execution.exit_code, p.execution.timed_out));
+    md.push_str(&format!(
+        "| Exit Code | `{:?}` (timed_out: `{}`) |\n",
+        p.execution.exit_code, p.execution.timed_out
+    ));
     md.push_str(&format!("| Wall Time | `{} ms` |\n", ru.wall_ms));
-    md.push_str(&format!("| CPU Time (User / Sys) | `{} ms / {} ms` |\n", ru.user_ms, ru.sys_ms));
-    md.push_str(&format!("| Peak RSS Memory | `{} KiB` ({:.2} MiB) |\n", ru.peak_rss_kb, ru.peak_rss_kb as f64 / 1024.0));
-    md.push_str(&format!("| Page Faults (Minor / Major) | `{} / {}` |\n", ru.minor_page_faults, ru.major_page_faults));
-    md.push_str(&format!("| Context Switches (Vol / Invol) | `{} / {}` |\n\n", ru.voluntary_ctx_switches, ru.involuntary_ctx_switches));
+    md.push_str(&format!(
+        "| CPU Time (User / Sys) | `{} ms / {} ms` |\n",
+        ru.user_ms, ru.sys_ms
+    ));
+    md.push_str(&format!(
+        "| Peak RSS Memory | `{} KiB` ({:.2} MiB) |\n",
+        ru.peak_rss_kb,
+        ru.peak_rss_kb as f64 / 1024.0
+    ));
+    md.push_str(&format!(
+        "| Page Faults (Minor / Major) | `{} / {}` |\n",
+        ru.minor_page_faults, ru.major_page_faults
+    ));
+    md.push_str(&format!(
+        "| Context Switches (Vol / Invol) | `{} / {}` |\n\n",
+        ru.voluntary_ctx_switches, ru.involuntary_ctx_switches
+    ));
 
     md.push_str("## Workspace Boundary Diff\n\n");
     md.push_str(&format!(
-        "- **Pre-Tree Merkle:** `{}...` ({} files)\n- **Post-Tree Merkle:** `{}...` ({} files)\n- **Changes:** `+{} added`, `~{} modified`, `-{} deleted` (`{} bytes` delta)\n\n",
-        &p.pre_snapshot.merkle_root_sha256[..16],
+        "- **Pre-Tree Merkle:** `{}...` ({} files)\n- **Post-Tree Merkle:** `{}...` ({} files)\n- **Changes:** `+{} added`, `~{} modified`, `-{} deleted` (`{} bytes` impact)\n\n",
+        short_hex(&p.pre_snapshot.merkle_root_sha256, 16),
         p.pre_snapshot.file_count,
-        &p.post_snapshot.merkle_root_sha256[..16],
+        short_hex(&p.post_snapshot.merkle_root_sha256, 16),
         p.post_snapshot.file_count,
         p.tree_diff.added.len(),
         p.tree_diff.modified.len(),
@@ -356,15 +431,29 @@ pub fn render_markdown_summary(env: &ReceiptEnvelope) -> String {
     if let Some(ref audit) = p.syscall_audit {
         md.push_str("## Kernel Syscall Audit (`strace`)\n\n");
         md.push_str(&format!("- **Events observed:** {}\n", audit.total_events));
-        md.push_str(&format!("- **Unique `execve` binaries:** {}\n", audit.execs.len()));
-        md.push_str(&format!("- **Network `connect()` calls:** {}\n", audit.network_connects.len()));
-        md.push_str(&format!("- **External writes outside workspace:** {}\n\n", audit.external_writes.len()));
+        md.push_str(&format!(
+            "- **Unique `execve`/`execveat` binaries:** {}\n",
+            audit.execs.len()
+        ));
+        md.push_str(&format!(
+            "- **Network `connect`/`sendto`/`sendmsg` calls:** {}\n",
+            audit.network_connects.len()
+        ));
+        md.push_str(&format!(
+            "- **External writes outside workspace:** {}\n\n",
+            audit.external_writes.len()
+        ));
     }
 
     if !p.artifacts.is_empty() {
-        md.push_str("## Artifact Byte Budgets\n\n| Path | Size | Limit | Status |\n| :--- | ---: | ---: | :--- |\n");
+        md.push_str(
+            "## Artifact Byte Budgets\n\n| Path | Size | Limit | Status |\n| :--- | ---: | ---: | :--- |\n",
+        );
         for a in &p.artifacts {
-            let sz = a.bytes.map(|b| format!("{} B", b)).unwrap_or_else(|| "MISSING".into());
+            let sz = a
+                .bytes
+                .map(|b| format!("{} B", b))
+                .unwrap_or_else(|| "MISSING".into());
             md.push_str(&format!(
                 "| `{}` | `{}` | `{} B` | {} |\n",
                 a.path,
@@ -406,31 +495,49 @@ pub fn diff_receipts(a: &ReceiptEnvelope, b: &ReceiptEnvelope) -> String {
 
     let mut out = String::new();
     out.push_str("=== ReceiptGate Differential Comparison (A -> B) ===\n");
-    out.push_str(&format!("A: {} [{}] ({})\n", pa.contract_name, pa.verdict, &a.receipt_sha256[..16]));
-    out.push_str(&format!("B: {} [{}] ({})\n", pb.contract_name, pb.verdict, &b.receipt_sha256[..16]));
+    out.push_str(&format!(
+        "A: {} [{}] ({})\n",
+        pa.contract_name,
+        pa.verdict,
+        short_hex(&a.receipt_sha256, 16)
+    ));
+    out.push_str(&format!(
+        "B: {} [{}] ({})\n",
+        pb.contract_name,
+        pb.verdict,
+        short_hex(&b.receipt_sha256, 16)
+    ));
     out.push_str(&format!("Cmd A: {}\n", pa.execution.argv.join(" ")));
     out.push_str(&format!("Cmd B: {}\n\n", pb.execution.argv.join(" ")));
 
     out.push_str(&format!(
         "Wall Time     : {:>8} ms  -> {:>8} ms  ({})\n",
-        ra.wall_ms, rb.wall_ms, pct(ra.wall_ms, rb.wall_ms)
+        ra.wall_ms,
+        rb.wall_ms,
+        pct(ra.wall_ms, rb.wall_ms)
     ));
     out.push_str(&format!(
         "Peak RSS      : {:>8} KiB -> {:>8} KiB ({})\n",
-        ra.peak_rss_kb, rb.peak_rss_kb, pct(ra.peak_rss_kb, rb.peak_rss_kb)
+        ra.peak_rss_kb,
+        rb.peak_rss_kb,
+        pct(ra.peak_rss_kb, rb.peak_rss_kb)
     ));
     out.push_str(&format!(
         "User CPU      : {:>8} ms  -> {:>8} ms  ({})\n",
-        ra.user_ms, rb.user_ms, pct(ra.user_ms, rb.user_ms)
+        ra.user_ms,
+        rb.user_ms,
+        pct(ra.user_ms, rb.user_ms)
     ));
     out.push_str(&format!(
         "Sys CPU       : {:>8} ms  -> {:>8} ms  ({})\n",
-        ra.sys_ms, rb.sys_ms, pct(ra.sys_ms, rb.sys_ms)
+        ra.sys_ms,
+        rb.sys_ms,
+        pct(ra.sys_ms, rb.sys_ms)
     ));
     out.push_str(&format!(
         "Stdout Digest : {} -> {} ({})\n",
-        &pa.execution.stdout.sha256[..16],
-        &pb.execution.stdout.sha256[..16],
+        short_hex(&pa.execution.stdout.sha256, 16),
+        short_hex(&pb.execution.stdout.sha256, 16),
         if pa.execution.stdout.sha256 == pb.execution.stdout.sha256 {
             "IDENTICAL"
         } else {

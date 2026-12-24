@@ -9,7 +9,7 @@ use contract::{
     Contract, evaluate_budget, evaluate_ensures, evaluate_requires, run_oracles,
     starter_contract_toml,
 };
-use crypto::{generate_keypair, load_signing_key};
+use crypto::{generate_keypair, load_signing_key, random_hex, short_hex};
 use receipt::{
     BuildReceiptInput, ReceiptEnvelope, build_receipt, diff_receipts, render_markdown_summary,
     verify_receipt,
@@ -17,8 +17,9 @@ use receipt::{
 use runner::{ExecOutcome, ResourceUsage, StreamDigest, run_measured};
 use snapshot::{diff_snapshots, snapshot_workspace};
 use std::env;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use trace::{parse_strace_file, strace_available, wrap_with_strace};
@@ -40,7 +41,10 @@ fn main() -> ExitCode {
             println!("receiptgate {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
-        other => Err(format!("unknown subcommand '{}'. Run 'receiptgate --help'.", other)),
+        other => Err(format!(
+            "unknown subcommand '{}'. Run 'receiptgate --help'.",
+            other
+        )),
     };
 
     match code {
@@ -64,8 +68,8 @@ SUBCOMMANDS:
     init [--out receiptgate.toml] [--force]
         Write a starter TOML execution contract (requires / budget / ensures / oracle).
 
-    keygen [--out-dir .receiptgate/keys] [--name signing]
-        Generate an offline Ed25519 signing/verifying keypair.
+    keygen [--out-dir .receiptgate/keys] [--name signing] [--force]
+        Generate an offline Ed25519 signing/verifying keypair (secret created atomically 0600).
 
     run [OPTIONS] -- <COMMAND...>
         Execute <COMMAND> under a contract, measure kernel wait4/rusage,
@@ -81,9 +85,10 @@ SUBCOMMANDS:
           --no-trace            Disable auto-tracing (contract syscall rules fail closed)
           --quiet               Do not echo child stdout/stderr to terminal
 
-    verify <receipt.json> [--pubkey <path>] [--check-workspace <dir>]
+    verify <receipt.json> [--pubkey <path>] [--check-workspace <dir>] [--allow-fail]
         Offline cryptographic verification of hash chain, verdict integrity,
         Ed25519 attestation, and optional live workspace/artifact drift.
+        Fails closed if receipt verdict is FAIL unless --allow-fail is passed.
 
     diff <receipt_a.json> <receipt_b.json>
         Compare two receipts side-by-side (Peak RSS KiB, wall/CPU ms, stdout digest, diff).
@@ -129,6 +134,7 @@ fn cmd_init(args: &[String]) -> Result<u8, String> {
 fn cmd_keygen(args: &[String]) -> Result<u8, String> {
     let mut out_dir = PathBuf::from(".receiptgate/keys");
     let mut name = "signing".to_string();
+    let mut force = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -140,30 +146,69 @@ fn cmd_keygen(args: &[String]) -> Result<u8, String> {
                 i += 1;
                 name = args.get(i).ok_or("--name requires a value")?.clone();
             }
+            "--force" => force = true,
             flag => return Err(format!("unknown flag for keygen: {}", flag)),
         }
         i += 1;
     }
 
-    fs::create_dir_all(&out_dir)
+    if name.contains('/') || name.contains("..") || name.is_empty() {
+        return Err(format!("invalid key name '{}'", name));
+    }
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&out_dir)
         .map_err(|e| format!("failed to create {}: {}", out_dir.display(), e))?;
-    let (secret_text, public_text) =
-        generate_keypair().map_err(|e| format!("failed to generate Ed25519 keypair: {}", e))?;
 
     let priv_path = out_dir.join(format!("{}.priv", name));
     let pub_path = out_dir.join(format!("{}.pub", name));
 
-    fs::write(&priv_path, &secret_text)
+    if (priv_path.exists() || pub_path.exists()) && !force {
+        return Err(format!(
+            "keypair already exists in {} (pass --force to overwrite)",
+            out_dir.display()
+        ));
+    }
+    if force {
+        let _ = fs::remove_file(&priv_path);
+        let _ = fs::remove_file(&pub_path);
+    }
+
+    let (secret_text, public_text) =
+        generate_keypair().map_err(|e| format!("failed to generate Ed25519 keypair: {}", e))?;
+
+    // Create secret key file atomically with mode 0600 (no world-readable TOCTOU window)
+    let mut priv_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&priv_path)
+        .map_err(|e| format!("failed to create {}: {}", priv_path.display(), e))?;
+    priv_file
+        .write_all(secret_text.as_bytes())
         .map_err(|e| format!("failed to write {}: {}", priv_path.display(), e))?;
-    let _ = fs::set_permissions(&priv_path, fs::Permissions::from_mode(0o600));
 
     fs::write(&pub_path, &public_text)
         .map_err(|e| format!("failed to write {}: {}", pub_path.display(), e))?;
 
     println!("Generated Ed25519 keypair:");
-    println!("  secret: {} (chmod 600)", priv_path.display());
+    println!("  secret: {} (atomic 0600)", priv_path.display());
     println!("  public: {}", pub_path.display());
     Ok(0)
+}
+
+fn create_private_trace_dir() -> Result<(PathBuf, PathBuf), String> {
+    let rand_suffix =
+        random_hex(16).map_err(|e| format!("failed to read OS randomness: {}", e))?;
+    let dir = env::temp_dir().join(format!("receiptgate-{}", rand_suffix));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("failed to create private trace dir {}: {}", dir.display(), e))?;
+    let log_file = dir.join("syscalls.log");
+    Ok((dir, log_file))
 }
 
 fn cmd_run(args: &[String]) -> Result<u8, String> {
@@ -211,7 +256,12 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
             "--trace" => force_trace = true,
             "--no-trace" => no_trace = true,
             "--quiet" => quiet = true,
-            flag => return Err(format!("unknown flag for run: {} (use '--' before command)", flag)),
+            flag => {
+                return Err(format!(
+                    "unknown flag for run: {} (use '--' before command)",
+                    flag
+                ));
+            }
         }
         i += 1;
     }
@@ -240,36 +290,42 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
         (empty_exec, None, pre_snapshot.clone(), diff, Vec::new(), Vec::new())
     } else {
         let use_trace = force_trace || (contract.needs_syscall_trace() && !no_trace);
-        let trace_file = if use_trace {
+        let trace_ctx = if use_trace {
             if !strace_available() {
                 if force_trace {
                     return Err("--trace requested, but 'strace' is not installed".into());
                 }
                 None
             } else {
-                Some(PathBuf::from(format!(
-                    "/tmp/receiptgate-trace-{}.log",
-                    std::process::id()
-                )))
+                Some(create_private_trace_dir()?)
             }
         } else {
             None
         };
 
-        let exec_argv = match &trace_file {
-            Some(tf) => wrap_with_strace(&cmd_argv, tf),
+        let exec_argv = match &trace_ctx {
+            Some((_, tf)) => wrap_with_strace(&cmd_argv, tf),
             None => cmd_argv.clone(),
         };
 
-        let mut outcome = run_measured(&exec_argv, &workspace, contract.budget.max_wall_ms, !quiet)?;
+        let run_res = run_measured(&exec_argv, &workspace, contract.budget.max_wall_ms, !quiet);
+        let mut outcome = match run_res {
+            Ok(o) => o,
+            Err(e) => {
+                if let Some((ref dir, _)) = trace_ctx {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                return Err(e);
+            }
+        };
         // Preserve the logical command argv in the receipt
         outcome.argv = cmd_argv.clone();
 
-        let audit = match &trace_file {
-            Some(tf) => {
-                let parsed = parse_strace_file(tf, &workspace)?;
-                let _ = fs::remove_file(tf);
-                Some(parsed)
+        let audit = match &trace_ctx {
+            Some((dir, tf)) => {
+                let parsed = parse_strace_file(tf, &workspace);
+                let _ = fs::remove_dir_all(dir);
+                Some(parsed?)
             }
             None => None,
         };
@@ -337,6 +393,7 @@ fn cmd_verify(args: &[String]) -> Result<u8, String> {
     let receipt_path = PathBuf::from(&args[0]);
     let mut pubkey: Option<PathBuf> = None;
     let mut check_workspace: Option<PathBuf> = None;
+    let mut allow_fail = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -351,6 +408,7 @@ fn cmd_verify(args: &[String]) -> Result<u8, String> {
                     args.get(i).ok_or("--check-workspace requires a dir")?,
                 ));
             }
+            "--allow-fail" => allow_fail = true,
             flag => return Err(format!("unknown flag for verify: {}", flag)),
         }
         i += 1;
@@ -361,13 +419,18 @@ fn cmd_verify(args: &[String]) -> Result<u8, String> {
     let envelope: ReceiptEnvelope = serde_json::from_str(&raw)
         .map_err(|e| format!("invalid receipt JSON {}: {}", receipt_path.display(), e))?;
 
-    match verify_receipt(&envelope, pubkey.as_deref(), check_workspace.as_deref()) {
+    match verify_receipt(
+        &envelope,
+        pubkey.as_deref(),
+        check_workspace.as_deref(),
+        allow_fail,
+    ) {
         Ok(notes) => {
             println!(
                 "VERIFIED OK — verdict={} contract={} receipt={}",
                 envelope.payload.verdict,
                 envelope.payload.contract_name,
-                &envelope.receipt_sha256[..16]
+                short_hex(&envelope.receipt_sha256, 16)
             );
             for n in notes {
                 println!("  [+] {}", n);
@@ -408,9 +471,13 @@ fn print_terminal_summary(env: &ReceiptEnvelope, out_path: &Path) {
     println!(
         "Contract : {} (sha256:{})",
         p.contract_name,
-        &p.chain.contract_sha256[..12]
+        short_hex(&p.chain.contract_sha256, 12)
     );
-    println!("Receipt  : {} (sha256:{})", out_path.display(), &env.receipt_sha256[..16]);
+    println!(
+        "Receipt  : {} (sha256:{})",
+        out_path.display(),
+        short_hex(&env.receipt_sha256, 16)
+    );
     println!(
         "Rusage   : wall={}ms | cpu={}ms/{}ms | peak_rss={} KiB ({:.2} MiB) | flt={}/{}",
         ru.wall_ms,
@@ -422,16 +489,16 @@ fn print_terminal_summary(env: &ReceiptEnvelope, out_path: &Path) {
         ru.major_page_faults
     );
     println!(
-        "Diff     : +{} ~{} -{} ({} B delta) | post_tree={}",
+        "Diff     : +{} ~{} -{} ({} B impact) | post_tree={}",
         p.tree_diff.added.len(),
         p.tree_diff.modified.len(),
         p.tree_diff.deleted.len(),
         p.tree_diff.total_changed_bytes,
-        &p.post_snapshot.merkle_root_sha256[..12]
+        short_hex(&p.post_snapshot.merkle_root_sha256, 12)
     );
     if let Some(ref audit) = p.syscall_audit {
         println!(
-            "Syscalls : {} events | {} execs | {} net_connects | {} ext_writes",
+            "Syscalls : {} events | {} execs | {} net_calls | {} ext_writes",
             audit.total_events,
             audit.execs.len(),
             audit.network_connects.len(),
@@ -478,37 +545,167 @@ fn unexecuted_outcome(argv: &[String]) -> ExecOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::path::Path;
 
     #[test]
-    fn test_ed25519_roundtrip_and_tamper_detection() {
+    fn test_ed25519_domain_separated_roundtrip_and_tamper() {
         let (sec, pubk) = generate_keypair().unwrap();
-        let tmp = std::env::temp_dir().join(format!("rg-key-test-{}", std::process::id()));
-        let _ = fs::create_dir_all(&tmp);
+        let tmp = std::env::temp_dir().join(format!("rg-key-test-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(&tmp).unwrap();
         let priv_p = tmp.join("k.priv");
         let pub_p = tmp.join("k.pub");
         fs::write(&priv_p, sec).unwrap();
         fs::write(&pub_p, pubk).unwrap();
 
         let sk = load_signing_key(&priv_p).unwrap();
-        let (pk_hex, sig_hex) = crypto::sign_message(&sk, b"deadbeef");
-        assert!(crypto::verify_signature(&pk_hex, &sig_hex, b"deadbeef").is_ok());
-        assert!(crypto::verify_signature(&pk_hex, &sig_hex, b"tampered").is_err());
+        let (pk_hex, sig_hex) = crypto::sign_receipt_hash(&sk, "deadbeef");
+        assert!(crypto::verify_receipt_signature(&pk_hex, &sig_hex, "deadbeef").is_ok());
+        assert!(crypto::verify_receipt_signature(&pk_hex, &sig_hex, "tampered").is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn test_strace_parser_catches_network_exec_and_ext_write() {
+    fn test_strace_catches_relative_escape_dirfd_udp_execveat_and_unfinished() {
         let sample = r#"
-1001 execve("/usr/bin/curl", ["curl", "https://example.com"], 0x7ff) = 0
-1001 connect(3, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("93.184.216.34")}, 16) = 0
-1001 openat(AT_FDCWD, "/etc/evil.conf", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 4
-1001 openat(AT_FDCWD, "/workspace/out.txt", O_WRONLY|O_CREAT, 0666) = 5
+1001 execveat(AT_FDCWD, "/usr/bin/curl", ["curl"], 0x7ff, 0) = 0
+1002 sendto(3, "\x01\x02", 2, 0, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("8.8.8.8")}, 16) = 2
+1003 connect(4, <unfinished ...>
+1004 openat(AT_FDCWD, "../outside.txt", O_WRONLY|O_CREAT, 0666) = 5
+1003 <... connect resumed> {sa_family=AF_INET6, sin6_port=htons(443), inet_pton(AF_INET6, "2001:db8::1", &sin6_addr)}, 28) = 0
+1005 openat(7</etc>, "cron.d/pwn", O_WRONLY|O_CREAT, 0600) = 6
+1006 openat(AT_FDCWD, "/workspace/sub/../safe.txt", O_WRONLY|O_CREAT, 0644) = 7
 "#;
         let audit = trace::parse_strace_text(sample, Path::new("/workspace"));
         assert_eq!(audit.execs, vec!["/usr/bin/curl"]);
-        assert_eq!(audit.network_connects, vec!["AF_INET:93.184.216.34:443"]);
-        assert_eq!(audit.external_writes, vec!["/etc/evil.conf"]);
+        assert!(audit.network_connects.contains(&"AF_INET:8.8.8.8:53".to_string()));
+        assert!(audit.network_connects.contains(&"AF_INET6:2001:db8::1:443".to_string()));
+        assert!(audit.external_writes.contains(&"/outside.txt".to_string()));
+        assert!(audit.external_writes.contains(&"/etc/cron.d/pwn".to_string()));
+        assert!(!audit.external_writes.iter().any(|p| p.contains("safe.txt")));
+    }
+
+    #[test]
+    fn test_same_length_overwrite_counts_full_impact_bytes() {
+        let mut f1 = BTreeMap::new();
+        f1.insert(
+            "a.bin".into(),
+            snapshot::FileEntry {
+                sha256: "aaa".into(),
+                bytes: 100_000,
+                executable: false,
+            },
+        );
+        let mut f2 = BTreeMap::new();
+        f2.insert(
+            "a.bin".into(),
+            snapshot::FileEntry {
+                sha256: "bbb".into(),
+                bytes: 100_000,
+                executable: false,
+            },
+        );
+        let before = snapshot::TreeSnapshot {
+            file_count: 1,
+            total_bytes: 100_000,
+            merkle_root_sha256: "m1".into(),
+            files: f1,
+        };
+        let after = snapshot::TreeSnapshot {
+            file_count: 1,
+            total_bytes: 100_000,
+            merkle_root_sha256: "m2".into(),
+            files: f2,
+        };
+        let diff = diff_snapshots(&before, &after);
+        assert_eq!(diff.total_changed_bytes, 100_000);
+    }
+
+    #[test]
+    fn test_safe_workspace_join_blocks_traversal_and_abs() {
+        let ws = Path::new("/workspace");
+        assert!(snapshot::safe_workspace_join(ws, "../etc/passwd").is_err());
+        assert!(snapshot::safe_workspace_join(ws, "/etc/passwd").is_err());
+        assert!(snapshot::safe_workspace_join(ws, "a/../../b").is_err());
+        assert_eq!(
+            snapshot::safe_workspace_join(ws, "target/release/bin").unwrap(),
+            PathBuf::from("/workspace/target/release/bin")
+        );
+    }
+
+    #[test]
+    fn test_verify_rejects_short_utf8_hashes_without_panic_and_rejects_fail_verdict() {
+        let empty = snapshot::TreeSnapshot {
+            file_count: 0,
+            total_bytes: 0,
+            merkle_root_sha256: "🔥".into(),
+            files: BTreeMap::new(),
+        };
+        let diff = diff_snapshots(&empty, &empty);
+        let contract: Contract = toml::from_str("name = \"t\"\n").unwrap();
+        let fail_check = contract::CheckResult {
+            phase: "ensures".into(),
+            rule: "ensures.test".into(),
+            passed: false,
+            detail: "boom".into(),
+        };
+        let env = build_receipt(
+            BuildReceiptInput {
+                workspace_root: "/tmp".into(),
+                contract,
+                contract_raw: "name = \"t\"\n".into(),
+                pre_snapshot: empty.clone(),
+                post_snapshot: empty,
+                tree_diff: diff,
+                execution: unexecuted_outcome(&["true".into()]),
+                syscall_audit: None,
+                artifacts: Vec::new(),
+                oracles: Vec::new(),
+                checks: vec![fail_check],
+            },
+            None,
+        )
+        .unwrap();
+
+        // Default verify must fail closed on verdict=FAIL
+        assert!(verify_receipt(&env, None, None, false).is_err());
+        // Explicit --allow-fail accepts authentic FAIL receipt
+        assert!(verify_receipt(&env, None, None, true).is_ok());
+
+        // Short UTF-8 hash tampering must return Err, NOT panic
+        let mut malformed = env.clone();
+        malformed.receipt_sha256 = "🔥🔥".into();
+        assert!(verify_receipt(&malformed, None, None, true).is_err());
+        // Formatting summary/diff on short UTF-8 hashes must also not panic
+        let _ = render_markdown_summary(&malformed);
+        let _ = diff_receipts(&malformed, &env);
+    }
+
+    #[test]
+    fn test_contract_validation_rejects_duplicate_oracles_and_traversal() {
+        let dup: Contract = toml::from_str(
+            r#"
+name = "bad"
+[[oracle]]
+name = "dup"
+cmd = ["true"]
+[[oracle]]
+name = "dup"
+cmd = ["true"]
+"#,
+        )
+        .unwrap();
+        assert!(dup.validate().is_err());
+
+        let trav: Contract = toml::from_str(
+            r#"
+name = "bad"
+[requires]
+required_files = ["../../etc/passwd"]
+"#,
+        )
+        .unwrap();
+        assert!(trav.validate().is_err());
     }
 }

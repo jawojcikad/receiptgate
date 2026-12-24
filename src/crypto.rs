@@ -6,6 +6,7 @@ use std::path::Path;
 
 const SECRET_PREFIX: &str = "RECEIPTGATE-ED25519-SECRET-V1:";
 const PUBLIC_PREFIX: &str = "RECEIPTGATE-ED25519-PUBLIC-V1:";
+pub const SIGNING_DOMAIN: &[u8] = b"receiptgate/v1:receipt:";
 
 pub fn sha256_bytes(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -25,6 +26,21 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn random_hex(num_bytes: usize) -> io::Result<String> {
+    let mut buf = vec![0u8; num_bytes];
+    let mut urandom = File::open("/dev/urandom")?;
+    urandom.read_exact(&mut buf)?;
+    Ok(hex::encode(buf))
+}
+
+/// Panic-free prefix slice safe for malformed or multi-byte UTF-8 input.
+pub fn short_hex(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
 }
 
 pub fn generate_keypair() -> io::Result<(String, String)> {
@@ -67,14 +83,21 @@ pub fn parse_verifying_key_str(raw: &str) -> Result<VerifyingKey, String> {
     VerifyingKey::from_bytes(&arr).map_err(|e| format!("invalid Ed25519 public key: {}", e))
 }
 
-pub fn sign_message(key: &SigningKey, msg: &[u8]) -> (String, String) {
-    let sig = key.sign(msg);
+pub fn sign_receipt_hash(key: &SigningKey, receipt_sha256: &str) -> (String, String) {
+    let mut msg = Vec::with_capacity(SIGNING_DOMAIN.len() + receipt_sha256.len());
+    msg.extend_from_slice(SIGNING_DOMAIN);
+    msg.extend_from_slice(receipt_sha256.as_bytes());
+    let sig = key.sign(&msg);
     let pub_hex = hex::encode(key.verifying_key().to_bytes());
     let sig_hex = hex::encode(sig.to_bytes());
     (pub_hex, sig_hex)
 }
 
-pub fn verify_signature(pub_hex: &str, sig_hex: &str, msg: &[u8]) -> Result<(), String> {
+pub fn verify_receipt_signature(
+    pub_hex: &str,
+    sig_hex: &str,
+    receipt_sha256: &str,
+) -> Result<(), String> {
     let vk = parse_verifying_key_str(pub_hex)?;
     let sig_bytes =
         hex::decode(sig_hex.trim()).map_err(|e| format!("invalid signature hex: {}", e))?;
@@ -82,6 +105,9 @@ pub fn verify_signature(pub_hex: &str, sig_hex: &str, msg: &[u8]) -> Result<(), 
         .try_into()
         .map_err(|_| "signature must be exactly 64 bytes".to_string())?;
     let sig = Signature::from_bytes(&sig_arr);
-    vk.verify(msg, &sig)
+    let mut msg = Vec::with_capacity(SIGNING_DOMAIN.len() + receipt_sha256.len());
+    msg.extend_from_slice(SIGNING_DOMAIN);
+    msg.extend_from_slice(receipt_sha256.as_bytes());
+    vk.verify(&msg, &sig)
         .map_err(|_| "Ed25519 signature verification failed".to_string())
 }

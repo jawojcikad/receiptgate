@@ -1,9 +1,9 @@
-use crate::crypto::sha256_file;
+use crate::crypto::{sha256_file, short_hex};
 use crate::runner::{ExecOutcome, run_measured};
-use crate::snapshot::{TreeDiff, build_globset, default_ignore_globs};
+use crate::snapshot::{TreeDiff, build_globset, default_ignore_globs, safe_workspace_join};
 use crate::trace::SyscallAudit;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -159,7 +159,45 @@ impl Contract {
             .map_err(|e| format!("failed to read contract {}: {}", path.display(), e))?;
         let parsed: Contract = toml::from_str(&raw)
             .map_err(|e| format!("failed to parse TOML contract {}: {}", path.display(), e))?;
+        parsed.validate()?;
         Ok((parsed, raw))
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("contract 'name' cannot be empty".to_string());
+        }
+        build_globset(&self.effective_ignore_globs())?;
+        build_globset(&self.ensures.allow_write_globs)?;
+        build_globset(&self.ensures.deny_write_globs)?;
+
+        let dummy = Path::new("/");
+        for rel in &self.requires.required_files {
+            safe_workspace_join(dummy, rel)
+                .map_err(|e| format!("invalid requires.required_files entry: {}", e))?;
+        }
+        for rel in self.requires.pinned_hashes.keys() {
+            safe_workspace_join(dummy, rel)
+                .map_err(|e| format!("invalid requires.pinned_hashes entry: {}", e))?;
+        }
+        for ab in &self.ensures.artifact_budgets {
+            safe_workspace_join(dummy, &ab.path)
+                .map_err(|e| format!("invalid ensures.artifact_budgets entry: {}", e))?;
+        }
+
+        let mut seen_oracles = HashSet::new();
+        for o in &self.oracle {
+            if o.name.trim().is_empty() {
+                return Err("oracle 'name' cannot be empty".to_string());
+            }
+            if !seen_oracles.insert(o.name.clone()) {
+                return Err(format!("duplicate oracle name '{}'", o.name));
+            }
+            if o.cmd.is_empty() {
+                return Err(format!("oracle '{}' has empty cmd", o.name));
+            }
+        }
+        Ok(())
     }
 
     pub fn effective_ignore_globs(&self) -> Vec<String> {
@@ -198,10 +236,7 @@ pub fn evaluate_requires(contract: &Contract, workspace: &Path) -> Vec<CheckResu
                     detail: if clean {
                         "working tree is clean".into()
                     } else {
-                        format!(
-                            "dirty working tree ({} entries)",
-                            dirty.lines().count()
-                        )
+                        format!("dirty working tree ({} entries)", dirty.lines().count())
                     },
                 });
             }
@@ -221,45 +256,61 @@ pub fn evaluate_requires(contract: &Contract, workspace: &Path) -> Vec<CheckResu
     }
 
     for rel in &contract.requires.required_files {
-        let p = workspace.join(rel);
-        let exists = p.exists();
-        checks.push(CheckResult {
-            phase: "requires".into(),
-            rule: format!("requires.required_files:{}", rel),
-            passed: exists,
-            detail: if exists {
-                "file present".into()
-            } else {
-                format!("missing required file '{}'", rel)
-            },
-        });
-    }
-
-    for (rel, expected_hash) in &contract.requires.pinned_hashes {
-        let p = workspace.join(rel);
-        let expected = expected_hash
-            .strip_prefix("sha256:")
-            .unwrap_or(expected_hash)
-            .to_lowercase();
-        match sha256_file(&p) {
-            Ok(actual) => {
-                let ok = actual == expected;
+        match safe_workspace_join(workspace, rel) {
+            Ok(p) => {
+                let exists = p.exists();
                 checks.push(CheckResult {
                     phase: "requires".into(),
-                    rule: format!("requires.pinned_hashes:{}", rel),
-                    passed: ok,
-                    detail: if ok {
-                        format!("sha256 matched ({})", &actual[..12])
+                    rule: format!("requires.required_files:{}", rel),
+                    passed: exists,
+                    detail: if exists {
+                        "file present".into()
                     } else {
-                        format!("expected sha256:{}, got sha256:{}", expected, actual)
+                        format!("missing required file '{}'", rel)
                     },
                 });
             }
             Err(e) => checks.push(CheckResult {
                 phase: "requires".into(),
+                rule: format!("requires.required_files:{}", rel),
+                passed: false,
+                detail: e,
+            }),
+        }
+    }
+
+    for (rel, expected_hash) in &contract.requires.pinned_hashes {
+        let expected = expected_hash
+            .strip_prefix("sha256:")
+            .unwrap_or(expected_hash)
+            .to_lowercase();
+        match safe_workspace_join(workspace, rel) {
+            Ok(p) => match sha256_file(&p) {
+                Ok(actual) => {
+                    let ok = actual == expected;
+                    checks.push(CheckResult {
+                        phase: "requires".into(),
+                        rule: format!("requires.pinned_hashes:{}", rel),
+                        passed: ok,
+                        detail: if ok {
+                            format!("sha256 matched ({})", short_hex(&actual, 12))
+                        } else {
+                            format!("expected sha256:{}, got sha256:{}", expected, actual)
+                        },
+                    });
+                }
+                Err(e) => checks.push(CheckResult {
+                    phase: "requires".into(),
+                    rule: format!("requires.pinned_hashes:{}", rel),
+                    passed: false,
+                    detail: format!("unable to hash '{}': {}", rel, e),
+                }),
+            },
+            Err(e) => checks.push(CheckResult {
+                phase: "requires".into(),
                 rule: format!("requires.pinned_hashes:{}", rel),
                 passed: false,
-                detail: format!("unable to hash '{}': {}", rel, e),
+                detail: e,
             }),
         }
     }
@@ -277,7 +328,10 @@ pub fn evaluate_budget(contract: &Contract, outcome: &ExecOutcome) -> Vec<CheckR
             phase: "budget".into(),
             rule: "budget.max_wall_ms".into(),
             passed: ok,
-            detail: format!("wall={}ms (limit={}ms, timed_out={})", ru.wall_ms, limit, outcome.timed_out),
+            detail: format!(
+                "wall={}ms (limit={}ms, timed_out={})",
+                ru.wall_ms, limit, outcome.timed_out
+            ),
         });
     }
 
@@ -354,7 +408,10 @@ pub fn evaluate_ensures(
             rule: "ensures.allow_write_globs".into(),
             passed: ok,
             detail: if ok {
-                format!("all {} changed path(s) within allowed globs", changed_paths.len())
+                format!(
+                    "all {} changed path(s) within allowed globs",
+                    changed_paths.len()
+                )
             } else {
                 format!("disallowed writes outside allowlist: {:?}", violations)
             },
@@ -421,7 +478,7 @@ pub fn evaluate_ensures(
     // 4. Artifact byte budgets (e.g., ELF binary size ceiling)
     let mut artifacts = Vec::new();
     for ab in &ens.artifact_budgets {
-        let full = workspace.join(&ab.path);
+        let full = safe_workspace_join(workspace, &ab.path)?;
         match fs::metadata(&full) {
             Ok(meta) if meta.is_file() => {
                 let bytes = meta.len();
@@ -476,9 +533,9 @@ pub fn evaluate_ensures(
                     rule: "ensures.deny_network".into(),
                     passed: ok,
                     detail: if ok {
-                        "zero AF_INET/AF_INET6 connect() calls observed".into()
+                        "zero AF_INET/AF_INET6 connect/sendto/sendmsg calls observed".into()
                     } else {
-                        format!("network connect(s) detected: {:?}", t.network_connects)
+                        format!("network activity detected: {:?}", t.network_connects)
                     },
                 });
             }
@@ -510,7 +567,10 @@ pub fn evaluate_ensures(
                     rule: "ensures.deny_exec".into(),
                     passed: ok,
                     detail: if ok {
-                        format!("checked {} unique execve binary paths; none forbidden", t.execs.len())
+                        format!(
+                            "checked {} unique execve/execveat binary paths; none forbidden",
+                            t.execs.len()
+                        )
                     } else {
                         format!("forbidden executable(s) invoked: {:?}", forbidden)
                     },
@@ -586,14 +646,14 @@ pub fn run_oracles(
                         divergence_detail = Some(format!(
                             "DIVERGENCE vs '{}': expected stdout sha256:{}, got sha256:{}",
                             target_name,
-                            &ref_hash[..12],
-                            &outcome.stdout.sha256[..12]
+                            short_hex(ref_hash, 12),
+                            short_hex(&outcome.stdout.sha256, 12)
                         ));
                     } else {
                         divergence_detail = Some(format!(
                             "byte-exact stdout match with '{}' ({})",
                             target_name,
-                            &ref_hash[..12]
+                            short_hex(ref_hash, 12)
                         ));
                     }
                 }

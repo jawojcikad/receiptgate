@@ -56,10 +56,12 @@ pub fn run_measured(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Place child in its own process group so timeout kills the entire tree cleanly.
+    // Place child in its own process group so timeout and teardown kill the entire tree cleanly.
     unsafe {
         cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }
@@ -98,28 +100,49 @@ pub fn run_measured(
         if let Some(limit) = timeout_ms {
             if start.elapsed().as_millis() as u64 >= limit {
                 timed_out = true;
+                // Brief SIGTERM grace so tracers (strace) can flush logs before SIGKILL
                 unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                    libc::kill(pid, libc::SIGKILL);
+                    libc::kill(-pid, libc::SIGTERM);
                 }
-                // Reap synchronously after SIGKILL
-                loop {
-                    let reap = unsafe { libc::wait4(pid, &mut status, 0, &mut ru) };
-                    if reap == pid {
+                let grace_start = Instant::now();
+                let mut reaped = false;
+                while grace_start.elapsed() < Duration::from_millis(50) {
+                    let r = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut ru) };
+                    if r == pid {
+                        reaped = true;
                         break;
                     }
-                    if reap < 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() == std::io::ErrorKind::Interrupted {
-                            continue;
+                    thread::sleep(Duration::from_millis(5));
+                }
+                if !reaped {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                    loop {
+                        let reap = unsafe { libc::wait4(pid, &mut status, 0, &mut ru) };
+                        if reap == pid {
+                            break;
                         }
-                        break;
+                        if reap < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            break;
+                        }
                     }
                 }
                 break;
             }
         }
         thread::sleep(Duration::from_millis(5));
+    }
+
+    // Reap/terminate any lingering orphaned descendants in the child process group so they
+    // cannot keep stdout/stderr pipes open and hang stream draining.
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
     }
 
     let wall_ms = start.elapsed().as_millis() as u64;
