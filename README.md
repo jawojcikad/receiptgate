@@ -1,5 +1,8 @@
 # ReceiptGate
 
+[![CI & Self-Attestation](https://github.com/jawojcikad/receiptgate/actions/workflows/ci.yml/badge.svg)](https://github.com/jawojcikad/receiptgate/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Stop trusting self-reported agent logs. Ship cryptographically signed, kernel-measured proof.**
 
 `receiptgate` is a single ~1.7 MiB native Rust binary that enforces **execution contracts** (`requires` / `sandbox` / `budget` / `ensures` / `oracle`) directly at the Linux kernel, ELF, and filesystem boundary—turning opaque AI agent runs, CI builds, and close-to-the-metal rewrites into **portable, offline-verifiable Execution Receipts**.

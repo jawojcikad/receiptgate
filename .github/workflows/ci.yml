@@ -52,5 +52,8 @@ jobs:
             --workspace .
 
       - name: Publish Release Receipt to Job Summary
-        if: always() && hashFiles('/tmp/ci.receipt.md') != ''
-        run: cat /tmp/ci.receipt.md >> "$GITHUB_STEP_SUMMARY"
+        if: always()
+        run: |
+          if [ -f /tmp/ci.receipt.md ]; then
+            cat /tmp/ci.receipt.md >> "$GITHUB_STEP_SUMMARY"
+          fi
