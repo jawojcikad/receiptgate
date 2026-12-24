@@ -3,6 +3,7 @@ use crate::crypto::{
     load_verifying_key, sha256_bytes, sha256_file, short_hex, sign_receipt_hash,
     verify_receipt_signature,
 };
+use crate::elf::ElfReport;
 use crate::isolate::SandboxInfo;
 use crate::runner::ExecOutcome;
 use crate::snapshot::{
@@ -44,6 +45,8 @@ pub struct ReceiptPayload {
     pub sandbox: Option<SandboxInfo>,
     pub syscall_audit: Option<SyscallAudit>,
     pub artifacts: Vec<ArtifactMeasurement>,
+    #[serde(default)]
+    pub elf_reports: Vec<ElfReport>,
     pub oracles: Vec<OracleResult>,
     pub checks: Vec<CheckResult>,
     pub chain: HashChain,
@@ -75,6 +78,7 @@ pub struct BuildReceiptInput {
     pub sandbox: Option<SandboxInfo>,
     pub syscall_audit: Option<SyscallAudit>,
     pub artifacts: Vec<ArtifactMeasurement>,
+    pub elf_reports: Vec<ElfReport>,
     pub oracles: Vec<OracleResult>,
     pub checks: Vec<CheckResult>,
 }
@@ -125,6 +129,7 @@ pub fn build_receipt(
         sandbox: input.sandbox,
         syscall_audit: input.syscall_audit,
         artifacts: input.artifacts,
+        elf_reports: input.elf_reports,
         oracles: input.oracles,
         checks: input.checks,
         chain,
@@ -388,6 +393,23 @@ pub fn verify_receipt(
                 }
             }
         }
+        for elf in &p.elf_reports {
+            match safe_workspace_existing_file(ws, &elf.path) {
+                Ok(full) => match sha256_file(&full) {
+                    Ok(actual) if actual == elf.sha256 => {
+                        notes.push(format!("ELF binary '{}' sha256 verified", elf.path));
+                    }
+                    Ok(actual) => errors.push(format!(
+                        "ELF binary '{}' hash drift: expected {}, got {}",
+                        elf.path,
+                        short_hex(&elf.sha256, 16),
+                        short_hex(&actual, 16)
+                    )),
+                    Err(e) => errors.push(format!("ELF binary '{}' unreadable: {}", elf.path, e)),
+                },
+                Err(e) => errors.push(format!("invalid ELF path '{}': {}", elf.path, e)),
+            }
+        }
     }
 
     if errors.is_empty() {
@@ -503,6 +525,26 @@ pub fn render_markdown_summary(env: &ReceiptEnvelope) -> String {
                 sz,
                 a.max_bytes,
                 if a.within_budget { "PASS" } else { "FAIL" }
+            ));
+        }
+        md.push('\n');
+    }
+
+    if !p.elf_reports.is_empty() {
+        md.push_str(
+            "## Native ELF64 Binary Inspection\n\n| Path | Arch/Type | Static | Stripped | W^X Safe | Load Mem | Needed Libs |\n| :--- | :--- | :--- | :--- | :--- | ---: | :--- |\n",
+        );
+        for e in &p.elf_reports {
+            md.push_str(&format!(
+                "| `{}` | `{}/{}` | `{}` | `{}` | `{}` | `{} B` | `{:?}` |\n",
+                e.path,
+                e.arch,
+                e.elf_type,
+                e.is_static,
+                e.is_stripped,
+                !e.has_rwx_segment && !e.has_exec_stack,
+                e.load_memsz_bytes,
+                e.needed_libs
             ));
         }
         md.push('\n');

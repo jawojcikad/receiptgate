@@ -1,0 +1,430 @@
+use crate::crypto::sha256_bytes;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
+
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const PT_GNU_STACK: u32 = 0x6474_e551;
+
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+
+const SHT_SYMTAB: u32 = 2;
+const SHT_STRTAB: u32 = 3;
+const SHT_DYNAMIC: u32 = 6;
+
+const DT_NULL: u64 = 0;
+const DT_NEEDED: u64 = 1;
+const DT_STRTAB: u64 = 5;
+const DT_STRSZ: u64 = 10;
+
+const MAX_PHDRS: usize = 4096;
+const MAX_SHDRS: usize = 65535;
+const MAX_DYN_ENTRIES: usize = 65536;
+const MAX_ELF_FILE_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB safety cap
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ElfCheckSpec {
+    pub path: String,
+    #[serde(default)]
+    pub expected_arch: Option<String>,
+    #[serde(default)]
+    pub require_stripped: Option<bool>,
+    #[serde(default)]
+    pub require_static: Option<bool>,
+    #[serde(default)]
+    pub deny_rwx_segments: Option<bool>,
+    #[serde(default)]
+    pub deny_exec_stack: Option<bool>,
+    #[serde(default)]
+    pub max_load_memsz_bytes: Option<u64>,
+    #[serde(default)]
+    pub allow_needed_libs: Vec<String>,
+    #[serde(default)]
+    pub deny_needed_libs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ElfReport {
+    pub path: String,
+    pub sha256: String,
+    pub file_bytes: u64,
+    pub arch: String,
+    pub elf_type: String,
+    pub is_static: bool,
+    pub is_stripped: bool,
+    pub interpreter: Option<String>,
+    pub needed_libs: Vec<String>,
+    pub has_rwx_segment: bool,
+    pub has_exec_stack: bool,
+    pub load_memsz_bytes: u64,
+    pub exec_bytes: u64,
+    pub section_count: usize,
+    pub program_header_count: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Endian(bool); // true = little-endian
+
+impl Endian {
+    fn u16(self, b: &[u8], off: usize) -> Option<u16> {
+        let s: [u8; 2] = b.get(off..off.checked_add(2)?)?.try_into().ok()?;
+        Some(if self.0 {
+            u16::from_le_bytes(s)
+        } else {
+            u16::from_be_bytes(s)
+        })
+    }
+
+    fn u32(self, b: &[u8], off: usize) -> Option<u32> {
+        let s: [u8; 4] = b.get(off..off.checked_add(4)?)?.try_into().ok()?;
+        Some(if self.0 {
+            u32::from_le_bytes(s)
+        } else {
+            u32::from_be_bytes(s)
+        })
+    }
+
+    fn u64(self, b: &[u8], off: usize) -> Option<u64> {
+        let s: [u8; 8] = b.get(off..off.checked_add(8)?)?.try_into().ok()?;
+        Some(if self.0 {
+            u64::from_le_bytes(s)
+        } else {
+            u64::from_be_bytes(s)
+        })
+    }
+}
+
+struct LoadSegment {
+    vaddr: u64,
+    offset: u64,
+    filesz: u64,
+}
+
+pub fn inspect_elf64_file(display_path: &str, full_path: &Path) -> Result<ElfReport, String> {
+    let meta = fs::metadata(full_path)
+        .map_err(|e| format!("failed to stat ELF '{}': {}", display_path, e))?;
+    if !meta.is_file() {
+        return Err(format!("'{}' is not a regular file", display_path));
+    }
+    if meta.len() > MAX_ELF_FILE_BYTES {
+        return Err(format!(
+            "ELF '{}' exceeds safety size cap ({} > {} bytes)",
+            display_path,
+            meta.len(),
+            MAX_ELF_FILE_BYTES
+        ));
+    }
+    let data = fs::read(full_path)
+        .map_err(|e| format!("failed to read ELF '{}': {}", display_path, e))?;
+    inspect_elf64_bytes(display_path, &data)
+}
+
+pub fn inspect_elf64_bytes(display_path: &str, data: &[u8]) -> Result<ElfReport, String> {
+    if data.len() < 64 {
+        return Err(format!("'{}' is too small to be an ELF64 binary", display_path));
+    }
+    if &data[0..4] != b"\x7fELF" {
+        return Err(format!("'{}' missing ELF magic header", display_path));
+    }
+    if data[4] != 2 {
+        return Err(format!(
+            "'{}' is not ELF64 (EI_CLASS={})",
+            display_path, data[4]
+        ));
+    }
+    let end = match data[5] {
+        1 => Endian(true),
+        2 => Endian(false),
+        other => return Err(format!("invalid ELF endianness EI_DATA={}", other)),
+    };
+
+    let e_type = end.u16(data, 16).ok_or("truncated e_type")?;
+    let e_machine = end.u16(data, 18).ok_or("truncated e_machine")?;
+    let e_phoff = end.u64(data, 32).ok_or("truncated e_phoff")?;
+    let e_shoff = end.u64(data, 40).ok_or("truncated e_shoff")?;
+    let e_phentsize = end.u16(data, 54).ok_or("truncated e_phentsize")? as usize;
+    let e_phnum = end.u16(data, 56).ok_or("truncated e_phnum")? as usize;
+    let e_shentsize = end.u16(data, 58).ok_or("truncated e_shentsize")? as usize;
+    let e_shnum = end.u16(data, 60).ok_or("truncated e_shnum")? as usize;
+    let e_shstrndx = end.u16(data, 62).ok_or("truncated e_shstrndx")? as usize;
+
+    if e_phnum > MAX_PHDRS {
+        return Err(format!("excessive program header count {}", e_phnum));
+    }
+    if e_shnum > MAX_SHDRS {
+        return Err(format!("excessive section header count {}", e_shnum));
+    }
+
+    let arch = match e_machine {
+        62 => "x86_64".to_string(),
+        183 => "aarch64".to_string(),
+        243 => "riscv64".to_string(),
+        3 => "x86".to_string(),
+        40 => "arm".to_string(),
+        other => format!("unknown({})", other),
+    };
+    let elf_type = match e_type {
+        1 => "REL".to_string(),
+        2 => "EXEC".to_string(),
+        3 => "DYN".to_string(),
+        4 => "CORE".to_string(),
+        other => format!("unknown({})", other),
+    };
+
+    // Parse program headers
+    let mut load_segments = Vec::new();
+    let mut interpreter: Option<String> = None;
+    let mut pt_dynamic: Option<(usize, usize)> = None;
+    let mut has_rwx_segment = false;
+    let mut saw_gnu_stack = false;
+    let mut has_exec_stack = false;
+    let mut load_memsz_bytes: u64 = 0;
+    let mut exec_bytes: u64 = 0;
+
+    if e_phnum > 0 {
+        if e_phentsize < 56 {
+            return Err(format!("invalid ELF64 phentsize {}", e_phentsize));
+        }
+        let phoff = usize::try_from(e_phoff).map_err(|_| "e_phoff overflow")?;
+        for i in 0..e_phnum {
+            let off = phoff
+                .checked_add(i.checked_mul(e_phentsize).ok_or("phdr offset overflow")?)
+                .ok_or("phdr offset overflow")?;
+            let end_off = off.checked_add(e_phentsize).ok_or("phdr end overflow")?;
+            if end_off > data.len() {
+                return Err("truncated program header table".to_string());
+            }
+            let p_type = end.u32(data, off).ok_or("truncated phdr p_type")?;
+            let p_flags = end.u32(data, off + 4).ok_or("truncated phdr p_flags")?;
+            let p_offset = end.u64(data, off + 8).ok_or("truncated phdr p_offset")?;
+            let p_vaddr = end.u64(data, off + 16).ok_or("truncated phdr p_vaddr")?;
+            let p_filesz = end.u64(data, off + 32).ok_or("truncated phdr p_filesz")?;
+            let p_memsz = end.u64(data, off + 40).ok_or("truncated phdr p_memsz")?;
+
+            match p_type {
+                PT_LOAD => {
+                    if (p_flags & PF_W) != 0 && (p_flags & PF_X) != 0 {
+                        has_rwx_segment = true;
+                    }
+                    load_memsz_bytes = load_memsz_bytes.saturating_add(p_memsz);
+                    if (p_flags & PF_X) != 0 {
+                        exec_bytes = exec_bytes.saturating_add(p_filesz);
+                    }
+                    load_segments.push(LoadSegment {
+                        vaddr: p_vaddr,
+                        offset: p_offset,
+                        filesz: p_filesz,
+                    });
+                }
+                PT_INTERP => {
+                    if let (Ok(o), Ok(sz)) = (usize::try_from(p_offset), usize::try_from(p_filesz))
+                        && let Some(slice) = o.checked_add(sz).and_then(|end_i| data.get(o..end_i))
+                    {
+                        let s = read_cstr(slice, 0);
+                        if !s.is_empty() {
+                            interpreter = Some(s);
+                        }
+                    }
+                }
+                PT_DYNAMIC => {
+                    if let (Ok(o), Ok(sz)) = (usize::try_from(p_offset), usize::try_from(p_filesz)) {
+                        pt_dynamic = Some((o, sz));
+                    }
+                }
+                PT_GNU_STACK => {
+                    saw_gnu_stack = true;
+                    if (p_flags & PF_X) != 0 {
+                        has_exec_stack = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // On Linux x86/x86_64, omitting PT_GNU_STACK defaults to an executable stack (READ_IMPLIES_EXEC).
+    if !saw_gnu_stack && (e_machine == 62 || e_machine == 3) && e_type != 1 {
+        has_exec_stack = true;
+    }
+
+    // Parse section headers (for stripped check & SHT_DYNAMIC fallback)
+    let mut has_symtab = false;
+    let mut has_debug_section = false;
+    let mut sec_dynamic: Option<(usize, usize, usize)> = None; // (off, size, sh_link)
+    let mut sections: Vec<(u32, u32, u64, u64, u32)> = Vec::new(); // (sh_name, sh_type, sh_offset, sh_size, sh_link)
+
+    if e_shnum > 0 && e_shoff > 0 {
+        if e_shentsize < 64 {
+            return Err(format!("invalid ELF64 shentsize {}", e_shentsize));
+        }
+        let shoff = usize::try_from(e_shoff).map_err(|_| "e_shoff overflow")?;
+        for i in 0..e_shnum {
+            let off = shoff
+                .checked_add(i.checked_mul(e_shentsize).ok_or("shdr offset overflow")?)
+                .ok_or("shdr offset overflow")?;
+            let end_off = off.checked_add(e_shentsize).ok_or("shdr end overflow")?;
+            if end_off > data.len() {
+                return Err("truncated section header table".to_string());
+            }
+            let sh_name = end.u32(data, off).ok_or("truncated shdr sh_name")?;
+            let sh_type = end.u32(data, off + 4).ok_or("truncated shdr sh_type")?;
+            let sh_offset = end.u64(data, off + 24).ok_or("truncated shdr sh_offset")?;
+            let sh_size = end.u64(data, off + 32).ok_or("truncated shdr sh_size")?;
+            let sh_link = end.u32(data, off + 40).ok_or("truncated shdr sh_link")?;
+            if sh_type == SHT_SYMTAB {
+                has_symtab = true;
+            }
+            if sh_type == SHT_DYNAMIC
+                && let (Ok(o), Ok(sz)) = (usize::try_from(sh_offset), usize::try_from(sh_size))
+            {
+                sec_dynamic = Some((o, sz, sh_link as usize));
+            }
+            sections.push((sh_name, sh_type, sh_offset, sh_size, sh_link));
+        }
+
+        // Check section names for `.debug*`
+        if let Some(&(_, SHT_STRTAB, shstr_off, shstr_sz, _)) = sections.get(e_shstrndx)
+            && let (Ok(o), Ok(sz)) = (usize::try_from(shstr_off), usize::try_from(shstr_sz))
+            && let Some(shstrtab) = o.checked_add(sz).and_then(|e| data.get(o..e))
+        {
+            for &(sh_name, _, _, _, _) in &sections {
+                let name = read_cstr(shstrtab, sh_name as usize);
+                if name.starts_with(".debug") {
+                    has_debug_section = true;
+                }
+            }
+        }
+    }
+
+    // Extract DT_NEEDED libraries from SHT_DYNAMIC (preferred) or PT_DYNAMIC (works even if section headers stripped)
+    let mut needed_libs = Vec::new();
+    if let Some((dyn_off, dyn_sz, link_idx)) = sec_dynamic
+        && let Some(&(_, SHT_STRTAB, str_off, str_sz, _)) = sections.get(link_idx)
+        && let (Ok(so), Ok(ssz)) = (usize::try_from(str_off), usize::try_from(str_sz))
+        && let Some(dynstr) = so.checked_add(ssz).and_then(|e| data.get(so..e))
+    {
+        needed_libs = parse_dt_needed(data, end, dyn_off, dyn_sz, Some(dynstr), &load_segments);
+    } else if let Some((dyn_off, dyn_sz)) = pt_dynamic {
+        needed_libs = parse_dt_needed(data, end, dyn_off, dyn_sz, None, &load_segments);
+    }
+
+    let is_static = interpreter.is_none() && needed_libs.is_empty();
+    let is_stripped = !has_symtab && !has_debug_section;
+
+    Ok(ElfReport {
+        path: display_path.to_string(),
+        sha256: sha256_bytes(data),
+        file_bytes: data.len() as u64,
+        arch,
+        elf_type,
+        is_static,
+        is_stripped,
+        interpreter,
+        needed_libs,
+        has_rwx_segment,
+        has_exec_stack,
+        load_memsz_bytes,
+        exec_bytes,
+        section_count: e_shnum,
+        program_header_count: e_phnum,
+    })
+}
+
+fn parse_dt_needed(
+    data: &[u8],
+    end: Endian,
+    dyn_off: usize,
+    dyn_sz: usize,
+    provided_dynstr: Option<&[u8]>,
+    loads: &[LoadSegment],
+) -> Vec<String> {
+    let count = (dyn_sz / 16).min(MAX_DYN_ENTRIES);
+    let mut needed_offsets = Vec::new();
+    let mut dt_strtab_vaddr: Option<u64> = None;
+    let mut dt_strsz: Option<u64> = None;
+
+    for i in 0..count {
+        let Some(off) = dyn_off.checked_add(i * 16) else {
+            break;
+        };
+        let (Some(tag), Some(val)) = (end.u64(data, off), end.u64(data, off + 8)) else {
+            break;
+        };
+        if tag == DT_NULL {
+            break;
+        }
+        match tag {
+            DT_NEEDED => needed_offsets.push(val),
+            DT_STRTAB => dt_strtab_vaddr = Some(val),
+            DT_STRSZ => dt_strsz = Some(val),
+            _ => {}
+        }
+    }
+
+    let dynstr: Option<&[u8]> = if let Some(s) = provided_dynstr {
+        Some(s)
+    } else if let Some(vaddr) = dt_strtab_vaddr {
+        vaddr_to_file_slice(vaddr, dt_strsz, loads, data)
+    } else {
+        None
+    };
+
+    if needed_offsets.is_empty() {
+        return Vec::new();
+    }
+    let Some(strtab) = dynstr else {
+        // Fail closed: DT_NEEDED entries exist but DT_STRTAB could not be resolved
+        return needed_offsets
+            .iter()
+            .map(|o| format!("<unresolvable-dt-needed:{}>", o))
+            .collect();
+    };
+
+    let mut libs = Vec::new();
+    for noff in needed_offsets {
+        if let Ok(idx) = usize::try_from(noff) {
+            let name = read_cstr(strtab, idx);
+            if !name.is_empty() {
+                libs.push(name);
+            } else {
+                libs.push(format!("<empty-dt-needed:{}>", noff));
+            }
+        }
+    }
+    libs
+}
+
+fn vaddr_to_file_slice<'a>(
+    vaddr: u64,
+    opt_len: Option<u64>,
+    loads: &[LoadSegment],
+    data: &'a [u8],
+) -> Option<&'a [u8]> {
+    for seg in loads {
+        let seg_end = seg.vaddr.checked_add(seg.filesz)?;
+        if vaddr >= seg.vaddr && vaddr < seg_end {
+            let delta = vaddr - seg.vaddr;
+            let file_off = seg.offset.checked_add(delta)?;
+            let avail = seg.filesz - delta;
+            let len = opt_len.unwrap_or(avail).min(avail).min(16 * 1024 * 1024);
+            let o = usize::try_from(file_off).ok()?;
+            let l = usize::try_from(len).ok()?;
+            return o.checked_add(l).and_then(|e| data.get(o..e));
+        }
+    }
+    None
+}
+
+fn read_cstr(buf: &[u8], offset: usize) -> String {
+    let Some(slice) = buf.get(offset..) else {
+        return String::new();
+    };
+    let len = slice
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(slice.len())
+        .min(512);
+    String::from_utf8_lossy(&slice[..len]).into_owned()
+}

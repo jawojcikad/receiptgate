@@ -20,6 +20,16 @@ deny_exec = ["curl", "wget", "nc"]
 path = "target/release/receiptgate"
 max_bytes = 2097152 # Hard 2 MiB ceiling on our own native ELF binary
 
+[[ensures.elf_checks]]
+path = "target/release/receiptgate"
+expected_arch = "x86_64"
+require_stripped = true
+deny_rwx_segments = true
+deny_exec_stack = true
+max_load_memsz_bytes = 4194304
+allow_needed_libs = ["libc.so.6", "libgcc_s.so.1", "libm.so.6", "ld-linux-x86-64.so.2"]
+deny_needed_libs = ["libpython*", "libnode*", "libv8*", "libjvm*"]
+
 [[oracle]]
 name = "cargo_unit_tests"
 cmd = ["cargo", "test", "--quiet"]

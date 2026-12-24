@@ -1,4 +1,5 @@
 use crate::crypto::{sha256_file, short_hex};
+use crate::elf::{ElfCheckSpec, ElfReport, inspect_elf64_file};
 use crate::isolate::{SandboxInfo, SandboxSpec};
 use crate::runner::{ExecOutcome, run_measured};
 use crate::snapshot::{
@@ -90,6 +91,8 @@ pub struct EnsuresSpec {
     #[serde(default)]
     pub artifact_budgets: Vec<ArtifactBudget>,
     #[serde(default)]
+    pub elf_checks: Vec<ElfCheckSpec>,
+    #[serde(default)]
     pub deny_network: Option<bool>,
     #[serde(default)]
     pub deny_exec: Vec<String>,
@@ -108,6 +111,7 @@ impl Default for EnsuresSpec {
             max_files_deleted: None,
             max_total_changed_bytes: None,
             artifact_budgets: Vec::new(),
+            elf_checks: Vec::new(),
             deny_network: None,
             deny_exec: Vec::new(),
             deny_external_writes: None,
@@ -189,6 +193,12 @@ impl Contract {
         for ab in &self.ensures.artifact_budgets {
             safe_workspace_join(dummy, &ab.path)
                 .map_err(|e| format!("invalid ensures.artifact_budgets entry: {}", e))?;
+        }
+        for ec in &self.ensures.elf_checks {
+            safe_workspace_join(dummy, &ec.path)
+                .map_err(|e| format!("invalid ensures.elf_checks entry: {}", e))?;
+            build_globset(&ec.allow_needed_libs)?;
+            build_globset(&ec.deny_needed_libs)?;
         }
 
         if self.budget.max_wall_ms == Some(0) {
@@ -380,6 +390,12 @@ pub fn evaluate_budget(contract: &Contract, outcome: &ExecOutcome) -> Vec<CheckR
     checks
 }
 
+pub struct EnsuresOutcome {
+    pub checks: Vec<CheckResult>,
+    pub artifacts: Vec<ArtifactMeasurement>,
+    pub elf_reports: Vec<ElfReport>,
+}
+
 pub fn evaluate_ensures(
     contract: &Contract,
     workspace: &Path,
@@ -387,7 +403,7 @@ pub fn evaluate_ensures(
     diff: &TreeDiff,
     trace: Option<&SyscallAudit>,
     sandbox: Option<&SandboxInfo>,
-) -> Result<(Vec<CheckResult>, Vec<ArtifactMeasurement>), String> {
+) -> Result<EnsuresOutcome, String> {
     let mut checks = Vec::new();
     let ens = &contract.ensures;
 
@@ -573,6 +589,109 @@ pub fn evaluate_ensures(
         }
     }
 
+    // 4b. Native ELF64 binary inspection checks (zero-dep ELF64 parser)
+    let mut elf_reports = Vec::new();
+    for ec in &ens.elf_checks {
+        let full = match safe_workspace_existing_file(workspace, &ec.path) {
+            Ok(p) => p,
+            Err(e) => {
+                checks.push(CheckResult {
+                    phase: "ensures".into(),
+                    rule: format!("ensures.elf:{}", ec.path),
+                    passed: false,
+                    detail: e,
+                });
+                continue;
+            }
+        };
+        let report = match inspect_elf64_file(&ec.path, &full) {
+            Ok(r) => r,
+            Err(e) => {
+                checks.push(CheckResult {
+                    phase: "ensures".into(),
+                    rule: format!("ensures.elf:{}", ec.path),
+                    passed: false,
+                    detail: e,
+                });
+                continue;
+            }
+        };
+
+        let mut failures = Vec::new();
+        if let Some(ref want_arch) = ec.expected_arch
+            && &report.arch != want_arch
+        {
+            failures.push(format!("arch={} (expected {})", report.arch, want_arch));
+        }
+        if ec.require_stripped == Some(true) && !report.is_stripped {
+            failures.push("binary is not stripped (symtab or .debug* present)".into());
+        }
+        if ec.require_static == Some(true) && !report.is_static {
+            failures.push(format!(
+                "binary is dynamically linked (interp={:?}, needed={:?})",
+                report.interpreter, report.needed_libs
+            ));
+        }
+        if ec.deny_rwx_segments == Some(true) && report.has_rwx_segment {
+            failures.push("W^X violation: PT_LOAD segment has both PF_W and PF_X".into());
+        }
+        if ec.deny_exec_stack == Some(true) && report.has_exec_stack {
+            failures.push("executable stack (PT_GNU_STACK has PF_X)".into());
+        }
+        if let Some(max_mem) = ec.max_load_memsz_bytes
+            && report.load_memsz_bytes > max_mem
+        {
+            failures.push(format!(
+                "load_memsz={} bytes > limit {} bytes",
+                report.load_memsz_bytes, max_mem
+            ));
+        }
+        if !ec.allow_needed_libs.is_empty() {
+            let allow = build_globset(&ec.allow_needed_libs)?;
+            let bad: Vec<&String> = report
+                .needed_libs
+                .iter()
+                .filter(|lib| !allow.is_match(lib.as_str()))
+                .collect();
+            if !bad.is_empty() {
+                failures.push(format!("disallowed DT_NEEDED libs: {:?}", bad));
+            }
+        }
+        if !ec.deny_needed_libs.is_empty() {
+            let deny = build_globset(&ec.deny_needed_libs)?;
+            let bad: Vec<&String> = report
+                .needed_libs
+                .iter()
+                .filter(|lib| deny.is_match(lib.as_str()))
+                .collect();
+            if !bad.is_empty() {
+                failures.push(format!("forbidden DT_NEEDED libs: {:?}", bad));
+            }
+        }
+
+        let ok = failures.is_empty();
+        checks.push(CheckResult {
+            phase: "ensures".into(),
+            rule: format!("ensures.elf:{}", ec.path),
+            passed: ok,
+            detail: if ok {
+                format!(
+                    "{} {} static={} stripped={} rwx={} load_memsz={}B needed={:?}",
+                    report.arch,
+                    report.elf_type,
+                    report.is_static,
+                    report.is_stripped,
+                    report.has_rwx_segment,
+                    report.load_memsz_bytes,
+                    report.needed_libs
+                )
+            } else {
+                failures.join("; ")
+            },
+        });
+        elf_reports.push(report);
+    }
+
     // 5. Kernel syscall & namespace boundary invariants (fail closed when enforcement missing)
     if ens.deny_network == Some(true) {
         let net_ns = sandbox.map(|s| s.unshare_net).unwrap_or(false);
@@ -706,7 +825,11 @@ pub fn evaluate_ensures(
         }
     }
 
-    Ok((checks, artifacts))
+    Ok(EnsuresOutcome {
+        checks,
+        artifacts,
+        elf_reports,
+    })
 }
 
 pub fn run_oracles(

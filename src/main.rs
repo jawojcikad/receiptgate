@@ -1,5 +1,6 @@
 mod contract;
 mod crypto;
+mod elf;
 mod isolate;
 mod receipt;
 mod runner;
@@ -296,7 +297,7 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
     let mut all_checks = evaluate_requires(&contract, &workspace);
     let requires_ok = all_checks.iter().all(|c| c.passed);
 
-    let (execution, sandbox_info, syscall_audit, post_snapshot, tree_diff, artifacts, oracles) =
+    let (execution, sandbox_info, syscall_audit, post_snapshot, tree_diff, artifacts, elf_reports, oracles) =
         if !requires_ok {
             eprintln!("[receiptgate] Precondition (requires) failed; aborting before execution.");
             let empty_exec = unexecuted_outcome(&cmd_argv);
@@ -307,6 +308,7 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
                 None,
                 pre_snapshot.clone(),
                 diff,
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
             )
@@ -377,7 +379,7 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
             let diff = diff_snapshots(&pre_snapshot, &post);
 
             all_checks.extend(evaluate_budget(&contract, &outcome));
-            let (ens_checks, artifacts) = evaluate_ensures(
+            let ens = evaluate_ensures(
                 &contract,
                 &workspace,
                 &outcome,
@@ -385,12 +387,21 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
                 audit.as_ref(),
                 sandbox_info.as_ref(),
             )?;
-            all_checks.extend(ens_checks);
+            all_checks.extend(ens.checks);
 
             let (oracles, oracle_checks) = run_oracles(&contract, &workspace)?;
             all_checks.extend(oracle_checks);
 
-            (outcome, sandbox_info, audit, post, diff, artifacts, oracles)
+            (
+                outcome,
+                sandbox_info,
+                audit,
+                post,
+                diff,
+                ens.artifacts,
+                ens.elf_reports,
+                oracles,
+            )
         };
 
     let receipt = build_receipt(
@@ -405,6 +416,7 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
             sandbox: sandbox_info,
             syscall_audit,
             artifacts,
+            elf_reports,
             oracles,
             checks: all_checks,
         },
@@ -730,6 +742,7 @@ mod tests {
                 sandbox: None,
                 syscall_audit: None,
                 artifacts: Vec::new(),
+                elf_reports: Vec::new(),
                 oracles: Vec::new(),
                 checks: vec![fail_check],
             },
@@ -813,5 +826,53 @@ required_files = ["../../etc/passwd"]
         )
         .unwrap();
         assert!(trav.validate().is_err());
+    }
+
+    #[test]
+    fn test_elf64_parser_malformed_rwx_missing_gnustack_and_unresolvable_needed() {
+        // 1. Truncated / bad magic must error without panic
+        assert!(elf::inspect_elf64_bytes("empty", &[]).is_err());
+        assert!(elf::inspect_elf64_bytes("txt", b"hello world").is_err());
+
+        // 2. Construct minimal ELF64 with 2 phdrs: RWX PT_LOAD + PT_DYNAMIC with unresolvable DT_NEEDED, NO PT_GNU_STACK
+        let mut buf = vec![0u8; 64 + 56 * 2 + 32];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // LE
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // x86_64
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+
+        // Phdr 0: PT_LOAD with PF_R|PF_W|PF_X (7)
+        let p0 = 64;
+        buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        buf[p0 + 4..p0 + 8].copy_from_slice(&7u32.to_le_bytes()); // RWX
+        buf[p0 + 32..p0 + 40].copy_from_slice(&64u64.to_le_bytes()); // filesz
+        buf[p0 + 40..p0 + 48].copy_from_slice(&4096u64.to_le_bytes()); // memsz
+
+        // Phdr 1: PT_DYNAMIC pointing to offset 64+112=176, size 32
+        let p1 = 64 + 56;
+        buf[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
+        buf[p1 + 8..p1 + 16].copy_from_slice(&176u64.to_le_bytes()); // p_offset
+        buf[p1 + 32..p1 + 40].copy_from_slice(&32u64.to_le_bytes()); // p_filesz
+
+        // Dynamic entry 0: DT_NEEDED (1), offset 42 (no DT_STRTAB -> must fail closed!)
+        buf[176..184].copy_from_slice(&1u64.to_le_bytes());
+        buf[184..192].copy_from_slice(&42u64.to_le_bytes());
+
+        let rep = elf::inspect_elf64_bytes("crafted.elf", &buf).unwrap();
+        assert_eq!(rep.arch, "x86_64");
+        assert!(rep.has_rwx_segment);
+        assert!(rep.has_exec_stack); // missing PT_GNU_STACK on x86_64
+        assert!(!rep.is_static); // fail closed on unresolvable DT_NEEDED!
+        assert_eq!(rep.needed_libs, vec!["<unresolvable-dt-needed:42>"]);
+        assert_eq!(rep.load_memsz_bytes, 4096);
+
+        // 3. Overflowing e_phoff must error cleanly, never panic
+        let mut bad_off = buf.clone();
+        bad_off[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(elf::inspect_elf64_bytes("overflow.elf", &bad_off).is_err());
     }
 }
