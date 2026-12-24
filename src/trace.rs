@@ -47,7 +47,7 @@ pub fn wrap_with_strace(argv: &[String], trace_file: &Path) -> Vec<String> {
         "-s".to_string(),
         "4096".to_string(),
         "-e".to_string(),
-        "trace=execve,execveat,open,openat,openat2,creat,connect,sendto,sendmsg".to_string(),
+        "trace=execve,execveat,chdir,fchdir,open,openat,openat2,creat,unlink,unlinkat,rename,renameat,renameat2,truncate,symlink,symlinkat,link,linkat,connect,sendto,sendmsg".to_string(),
         "-o".to_string(),
         trace_file.to_string_lossy().into_owned(),
         "--".to_string(),
@@ -72,7 +72,7 @@ pub fn parse_strace_text(raw: &str, canonical_root: &Path) -> SyscallAudit {
 
     // Reassemble `<unfinished ...>` / `<... syscall resumed>` lines per PID
     let mut unfinished: HashMap<String, String> = HashMap::new();
-    let mut complete_calls: Vec<String> = Vec::new();
+    let mut complete_calls: Vec<(String, String)> = Vec::new();
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -90,27 +90,49 @@ pub fn parse_strace_text(raw: &str, canonical_root: &Path) -> SyscallAudit {
                 let tail = &call[resumed_idx + " resumed>".len()..];
                 if let Some(mut head) = unfinished.remove(pid) {
                     head.push_str(tail);
-                    complete_calls.push(head);
+                    complete_calls.push((pid.to_string(), head));
                 }
             }
             continue;
         }
-        complete_calls.push(call.to_string());
+        complete_calls.push((pid.to_string(), call.to_string()));
     }
-    // Flush any unfinished entries (e.g. killed mid-syscall) so they are still audited
-    for (_, head) in unfinished {
-        complete_calls.push(head);
+    for (pid, head) in unfinished {
+        complete_calls.push((pid, head));
     }
 
-    for call in &complete_calls {
-        if let Some(rest) = call.strip_prefix("execve(") {
+    // Track per-PID current working directory across chdir/fchdir
+    let mut pid_cwds: HashMap<String, PathBuf> = HashMap::new();
+
+    for (pid, call) in &complete_calls {
+        let cwd = pid_cwds
+            .get(pid)
+            .map(PathBuf::as_path)
+            .unwrap_or(canonical_root);
+
+        if let Some(rest) = call.strip_prefix("chdir(") {
+            total_events += 1;
+            if !call_failed(rest)
+                && let Some(dir) = extract_first_quoted(rest)
+            {
+                let next = PathBuf::from(resolve_against_base(&dir, cwd));
+                pid_cwds.insert(pid.clone(), next);
+            }
+        } else if let Some(rest) = call.strip_prefix("fchdir(") {
+            total_events += 1;
+            if !call_failed(rest)
+                && let Some(dir) = extract_fd_annotation(rest)
+            {
+                pid_cwds.insert(pid.clone(), PathBuf::from(normalize_lexical(Path::new(&dir))));
+            }
+        } else if let Some(rest) = call.strip_prefix("execve(") {
             total_events += 1;
             if let Some(path) = extract_first_quoted(rest) {
                 execs.insert(path);
             }
         } else if let Some(rest) = call.strip_prefix("execveat(") {
             total_events += 1;
-            if let Some(resolved) = resolve_at_path(rest, canonical_root) {
+            if let Some(resolved) = resolve_at_path(rest, cwd) {
                 execs.insert(resolved);
             } else if let Some(path) = extract_first_quoted(rest) {
                 execs.insert(path);
@@ -121,43 +143,72 @@ pub fn parse_strace_text(raw: &str, canonical_root: &Path) -> SyscallAudit {
             .or_else(|| call.strip_prefix("sendmsg("))
         {
             total_events += 1;
-            if rest.contains("AF_INET") {
-                if let Some(ep) = extract_inet_endpoint(rest) {
-                    network_connects.insert(ep);
-                }
+            if rest.contains("AF_INET")
+                && let Some(ep) = extract_inet_endpoint(rest)
+            {
+                network_connects.insert(ep);
             }
-        } else if let Some(rest) = call.strip_prefix("openat(") {
+        } else if let Some(rest) = call
+            .strip_prefix("openat(")
+            .or_else(|| call.strip_prefix("openat2("))
+        {
             total_events += 1;
-            if is_write_flags(rest) {
-                if let Some(resolved) = resolve_at_path(rest, canonical_root) {
-                    if is_external_write_path(&resolved, canonical_root) {
-                        external_writes.insert(resolved);
-                    }
-                }
-            }
-        } else if let Some(rest) = call.strip_prefix("openat2(") {
-            total_events += 1;
-            if is_write_flags(rest) {
-                if let Some(resolved) = resolve_at_path(rest, canonical_root) {
-                    if is_external_write_path(&resolved, canonical_root) {
-                        external_writes.insert(resolved);
-                    }
-                }
+            if is_write_flags(rest)
+                && let Some(resolved) = resolve_at_path(rest, cwd)
+                && is_external_write_path(&resolved, canonical_root)
+            {
+                external_writes.insert(resolved);
             }
         } else if let Some(rest) = call.strip_prefix("open(") {
             total_events += 1;
-            if is_write_flags(rest) {
-                if let Some(path) = extract_first_quoted(rest) {
-                    let resolved = resolve_against_base(&path, canonical_root);
-                    if is_external_write_path(&resolved, canonical_root) {
-                        external_writes.insert(resolved);
-                    }
+            if is_write_flags(rest)
+                && let Some(path) = extract_first_quoted(rest)
+            {
+                let resolved = resolve_against_base(&path, cwd);
+                if is_external_write_path(&resolved, canonical_root) {
+                    external_writes.insert(resolved);
                 }
             }
-        } else if let Some(rest) = call.strip_prefix("creat(") {
+        } else if let Some(rest) = call
+            .strip_prefix("creat(")
+            .or_else(|| call.strip_prefix("unlink("))
+            .or_else(|| call.strip_prefix("truncate("))
+        {
             total_events += 1;
             if let Some(path) = extract_first_quoted(rest) {
-                let resolved = resolve_against_base(&path, canonical_root);
+                let resolved = resolve_against_base(&path, cwd);
+                if is_external_write_path(&resolved, canonical_root) {
+                    external_writes.insert(resolved);
+                }
+            }
+        } else if let Some(rest) = call.strip_prefix("unlinkat(") {
+            total_events += 1;
+            if let Some(resolved) = resolve_at_path(rest, cwd)
+                && is_external_write_path(&resolved, canonical_root)
+            {
+                external_writes.insert(resolved);
+            }
+        } else if let Some(rest) = call
+            .strip_prefix("rename(")
+            .or_else(|| call.strip_prefix("symlink("))
+            .or_else(|| call.strip_prefix("link("))
+        {
+            total_events += 1;
+            for path in extract_all_quoted(rest) {
+                let resolved = resolve_against_base(&path, cwd);
+                if is_external_write_path(&resolved, canonical_root) {
+                    external_writes.insert(resolved);
+                }
+            }
+        } else if let Some(rest) = call
+            .strip_prefix("renameat(")
+            .or_else(|| call.strip_prefix("renameat2("))
+            .or_else(|| call.strip_prefix("symlinkat("))
+            .or_else(|| call.strip_prefix("linkat("))
+        {
+            total_events += 1;
+            for path in extract_all_quoted(rest) {
+                let resolved = resolve_against_base(&path, cwd);
                 if is_external_write_path(&resolved, canonical_root) {
                     external_writes.insert(resolved);
                 }
@@ -168,7 +219,8 @@ pub fn parse_strace_text(raw: &str, canonical_root: &Path) -> SyscallAudit {
     let execs: Vec<String> = execs.into_iter().collect();
     let network_connects: Vec<String> = network_connects.into_iter().collect();
     let external_writes: Vec<String> = external_writes.into_iter().collect();
-    let audit_sha256 = compute_audit_sha256(&execs, &network_connects, &external_writes, total_events);
+    let audit_sha256 =
+        compute_audit_sha256(&execs, &network_connects, &external_writes, total_events);
 
     SyscallAudit {
         tracer: "linux-strace".to_string(),
@@ -180,6 +232,10 @@ pub fn parse_strace_text(raw: &str, canonical_root: &Path) -> SyscallAudit {
     }
 }
 
+fn call_failed(rest: &str) -> bool {
+    rest.contains(") = -1 ")
+}
+
 fn is_write_flags(rest: &str) -> bool {
     rest.contains("O_WRONLY")
         || rest.contains("O_RDWR")
@@ -188,33 +244,31 @@ fn is_write_flags(rest: &str) -> bool {
         || rest.contains("O_APPEND")
 }
 
-/// Resolves the path argument of `openat` / `openat2` / `execveat`, honoring `strace -y` dirfd
-/// annotations such as `4</etc>, "cron.d/evil"` as well as `AT_FDCWD, "../escape"`.
-fn resolve_at_path(rest: &str, canonical_root: &Path) -> Option<String> {
+fn extract_fd_annotation(arg: &str) -> Option<String> {
+    let first_arg = arg.split([',', ')']).next().unwrap_or("");
+    let lt = first_arg.find('<')?;
+    let gt = first_arg.rfind('>')?;
+    if lt < gt {
+        let s = &first_arg[lt + 1..gt];
+        if s.starts_with('/') {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn resolve_at_path(rest: &str, cwd: &Path) -> Option<String> {
     let raw_path = extract_first_quoted(rest)?;
     if raw_path.starts_with('/') {
         return Some(normalize_lexical(Path::new(&raw_path)));
     }
-    // Check if the first argument before ',' has a `-y` dirfd annotation like `4</etc>`
-    let first_arg = rest.split(',').next().unwrap_or("");
-    let base: PathBuf = if let (Some(lt), Some(gt)) = (first_arg.find('<'), first_arg.rfind('>')) {
-        if lt < gt {
-            let dir_str = &first_arg[lt + 1..gt];
-            if dir_str.starts_with('/') {
-                PathBuf::from(dir_str)
-            } else {
-                canonical_root.to_path_buf()
-            }
-        } else {
-            canonical_root.to_path_buf()
-        }
-    } else {
-        canonical_root.to_path_buf()
-    };
+    let base: PathBuf = extract_fd_annotation(rest)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cwd.to_path_buf());
     Some(resolve_against_base(&raw_path, &base))
 }
 
-fn resolve_against_base(raw_path: &str, base: &Path) -> String {
+pub fn resolve_against_base(raw_path: &str, base: &Path) -> String {
     let p = Path::new(raw_path);
     if p.is_absolute() {
         normalize_lexical(p)
@@ -223,7 +277,7 @@ fn resolve_against_base(raw_path: &str, base: &Path) -> String {
     }
 }
 
-fn normalize_lexical(path: &Path) -> String {
+pub fn normalize_lexical(path: &Path) -> String {
     let mut stack: Vec<&std::ffi::OsStr> = Vec::new();
     let mut is_abs = false;
     for comp in path.components() {
@@ -251,11 +305,11 @@ fn normalize_lexical(path: &Path) -> String {
 }
 
 fn split_pid_prefix(line: &str) -> (&str, &str) {
-    if let Some(rest) = line.strip_prefix("[pid ") {
-        if let Some(idx) = rest.find(']') {
-            let pid = rest[..idx].trim();
-            return (pid, rest[idx + 1..].trim_start());
-        }
+    if let Some(rest) = line.strip_prefix("[pid ")
+        && let Some(idx) = rest.find(']')
+    {
+        let pid = rest[..idx].trim();
+        return (pid, rest[idx + 1..].trim_start());
     }
     let bytes = line.as_bytes();
     let mut i = 0;
@@ -269,22 +323,32 @@ fn split_pid_prefix(line: &str) -> (&str, &str) {
 }
 
 fn extract_first_quoted(s: &str) -> Option<String> {
-    let start = s.find('"')? + 1;
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in s[start..].chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some(out);
-        } else {
-            out.push(ch);
+    extract_all_quoted(s).into_iter().next()
+}
+
+fn extract_all_quoted(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            let mut item = String::new();
+            let mut escaped = false;
+            for ch in chars.by_ref() {
+                if escaped {
+                    item.push(ch);
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    out.push(item);
+                    break;
+                } else {
+                    item.push(ch);
+                }
+            }
         }
     }
-    None
+    out
 }
 
 fn extract_inet_endpoint(rest: &str) -> Option<String> {
@@ -295,10 +359,7 @@ fn extract_inet_endpoint(rest: &str) -> Option<String> {
     } else {
         return None;
     };
-    let addr_section = rest
-        .find("AF_INET")
-        .map(|idx| &rest[idx..])
-        .unwrap_or(rest);
+    let addr_section = rest.find("AF_INET").map(|idx| &rest[idx..]).unwrap_or(rest);
     let ip = extract_first_quoted(addr_section).unwrap_or_else(|| "unknown".to_string());
     let port = addr_section
         .split("htons(")
@@ -308,11 +369,10 @@ fn extract_inet_endpoint(rest: &str) -> Option<String> {
     Some(format!("{}:{}:{}", family, ip, port))
 }
 
-fn is_external_write_path(resolved_path: &str, canonical_root: &Path) -> bool {
+pub fn is_external_write_path(resolved_path: &str, canonical_root: &Path) -> bool {
     if !resolved_path.starts_with('/') {
         return true;
     }
-    // Ignore standard harmless device/proc pseudo-files
     if resolved_path == "/dev/null"
         || resolved_path == "/dev/tty"
         || resolved_path.starts_with("/dev/pts/")

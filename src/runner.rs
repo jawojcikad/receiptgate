@@ -82,6 +82,8 @@ pub fn run_measured(
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     let mut timed_out = false;
 
+    let mut poll_us: u64 = 200;
+
     loop {
         let flags = if timeout_ms.is_some() { libc::WNOHANG } else { 0 };
         let res = unsafe { libc::wait4(pid, &mut status, flags, &mut ru) };
@@ -97,46 +99,47 @@ pub fn run_measured(
         }
 
         // res == 0 (still running, WNOHANG active)
-        if let Some(limit) = timeout_ms {
-            if start.elapsed().as_millis() as u64 >= limit {
-                timed_out = true;
-                // Brief SIGTERM grace so tracers (strace) can flush logs before SIGKILL
-                unsafe {
-                    libc::kill(-pid, libc::SIGTERM);
+        if let Some(limit) = timeout_ms
+            && start.elapsed().as_millis() as u64 >= limit
+        {
+            timed_out = true;
+            // Brief SIGTERM grace so tracers (strace) can flush logs before SIGKILL
+            unsafe {
+                libc::kill(-pid, libc::SIGTERM);
+            }
+            let grace_start = Instant::now();
+            let mut reaped = false;
+            while grace_start.elapsed() < Duration::from_millis(50) {
+                let r = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut ru) };
+                if r == pid {
+                    reaped = true;
+                    break;
                 }
-                let grace_start = Instant::now();
-                let mut reaped = false;
-                while grace_start.elapsed() < Duration::from_millis(50) {
-                    let r = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut ru) };
-                    if r == pid {
-                        reaped = true;
+                thread::sleep(Duration::from_millis(2));
+            }
+            if !reaped {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                loop {
+                    let reap = unsafe { libc::wait4(pid, &mut status, 0, &mut ru) };
+                    if reap == pid {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                if !reaped {
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
-                        libc::kill(pid, libc::SIGKILL);
-                    }
-                    loop {
-                        let reap = unsafe { libc::wait4(pid, &mut status, 0, &mut ru) };
-                        if reap == pid {
-                            break;
+                    if reap < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
                         }
-                        if reap < 0 {
-                            let err = std::io::Error::last_os_error();
-                            if err.kind() == std::io::ErrorKind::Interrupted {
-                                continue;
-                            }
-                            break;
-                        }
+                        break;
                     }
                 }
-                break;
             }
+            break;
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_micros(poll_us));
+        poll_us = (poll_us * 2).min(5_000);
     }
 
     // Reap/terminate any lingering orphaned descendants in the child process group so they

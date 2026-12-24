@@ -1,6 +1,9 @@
 use crate::crypto::{sha256_file, short_hex};
 use crate::runner::{ExecOutcome, run_measured};
-use crate::snapshot::{TreeDiff, build_globset, default_ignore_globs, safe_workspace_join};
+use crate::snapshot::{
+    TreeDiff, build_globset, default_ignore_globs, safe_workspace_existing_file,
+    safe_workspace_join,
+};
 use crate::trace::SyscallAudit;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -185,6 +188,12 @@ impl Contract {
                 .map_err(|e| format!("invalid ensures.artifact_budgets entry: {}", e))?;
         }
 
+        if self.budget.max_wall_ms == Some(0) {
+            return Err("budget.max_wall_ms must be greater than 0".to_string());
+        }
+        if self.ensures.allow_exit_codes.is_empty() {
+            return Err("ensures.allow_exit_codes cannot be empty".to_string());
+        }
         let mut seen_oracles = HashSet::new();
         for o in &self.oracle {
             if o.name.trim().is_empty() {
@@ -284,7 +293,7 @@ pub fn evaluate_requires(contract: &Contract, workspace: &Path) -> Vec<CheckResu
             .strip_prefix("sha256:")
             .unwrap_or(expected_hash)
             .to_lowercase();
-        match safe_workspace_join(workspace, rel) {
+        match safe_workspace_existing_file(workspace, rel) {
             Ok(p) => match sha256_file(&p) {
                 Ok(actual) => {
                     let ok = actual == expected;
@@ -478,7 +487,49 @@ pub fn evaluate_ensures(
     // 4. Artifact byte budgets (e.g., ELF binary size ceiling)
     let mut artifacts = Vec::new();
     for ab in &ens.artifact_budgets {
-        let full = safe_workspace_join(workspace, &ab.path)?;
+        let joined = safe_workspace_join(workspace, &ab.path)?;
+        if !joined.exists() {
+            let ok = !ab.required;
+            artifacts.push(ArtifactMeasurement {
+                path: ab.path.clone(),
+                exists: false,
+                bytes: None,
+                sha256: None,
+                max_bytes: ab.max_bytes,
+                within_budget: ok,
+            });
+            checks.push(CheckResult {
+                phase: "ensures".into(),
+                rule: format!("ensures.artifact_budget:{}", ab.path),
+                passed: ok,
+                detail: if ab.required {
+                    format!("required artifact '{}' not found", ab.path)
+                } else {
+                    format!("optional artifact '{}' not present", ab.path)
+                },
+            });
+            continue;
+        }
+        let full = match safe_workspace_existing_file(workspace, &ab.path) {
+            Ok(p) => p,
+            Err(e) => {
+                artifacts.push(ArtifactMeasurement {
+                    path: ab.path.clone(),
+                    exists: true,
+                    bytes: None,
+                    sha256: None,
+                    max_bytes: ab.max_bytes,
+                    within_budget: false,
+                });
+                checks.push(CheckResult {
+                    phase: "ensures".into(),
+                    rule: format!("ensures.artifact_budget:{}", ab.path),
+                    passed: false,
+                    detail: e,
+                });
+                continue;
+            }
+        };
         match fs::metadata(&full) {
             Ok(meta) if meta.is_file() => {
                 let bytes = meta.len();
@@ -500,24 +551,19 @@ pub fn evaluate_ensures(
                 });
             }
             _ => {
-                let ok = !ab.required;
                 artifacts.push(ArtifactMeasurement {
                     path: ab.path.clone(),
                     exists: false,
                     bytes: None,
                     sha256: None,
                     max_bytes: ab.max_bytes,
-                    within_budget: ok,
+                    within_budget: false,
                 });
                 checks.push(CheckResult {
                     phase: "ensures".into(),
                     rule: format!("ensures.artifact_budget:{}", ab.path),
-                    passed: ok,
-                    detail: if ab.required {
-                        format!("required artifact '{}' not found", ab.path)
-                    } else {
-                        format!("optional artifact '{}' not present", ab.path)
-                    },
+                    passed: false,
+                    detail: format!("artifact '{}' is not a regular file", ab.path),
                 });
             }
         }

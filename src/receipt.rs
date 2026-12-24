@@ -5,7 +5,7 @@ use crate::crypto::{
 };
 use crate::runner::ExecOutcome;
 use crate::snapshot::{
-    TreeDiff, TreeSnapshot, compute_diff_sha256, safe_workspace_join, snapshot_workspace,
+    TreeDiff, TreeSnapshot, compute_diff_sha256, safe_workspace_existing_file, snapshot_workspace,
 };
 use crate::trace::{SyscallAudit, compute_audit_sha256};
 use ed25519_dalek::SigningKey;
@@ -149,6 +149,7 @@ pub fn build_receipt(
 pub fn verify_receipt(
     envelope: &ReceiptEnvelope,
     pubkey_path: Option<&Path>,
+    contract_path: Option<&Path>,
     check_workspace: Option<&Path>,
     allow_fail_verdict: bool,
 ) -> Result<Vec<String>, Vec<String>> {
@@ -199,15 +200,15 @@ pub fn verify_receipt(
     {
         errors.push("tree_diff.diff_sha256 / chain.tree_diff_sha256 recomputation mismatch".into());
     }
-    if let Ok(b) = serde_json::to_vec(&p.execution) {
-        if sha256_bytes(&b) != p.chain.execution_sha256 {
-            errors.push("chain.execution_sha256 mismatch".into());
-        }
+    if let Ok(b) = serde_json::to_vec(&p.execution)
+        && sha256_bytes(&b) != p.chain.execution_sha256
+    {
+        errors.push("chain.execution_sha256 mismatch".into());
     }
-    if let Ok(b) = serde_json::to_vec(&p.oracles) {
-        if sha256_bytes(&b) != p.chain.oracles_sha256 {
-            errors.push("chain.oracles_sha256 mismatch".into());
-        }
+    if let Ok(b) = serde_json::to_vec(&p.oracles)
+        && sha256_bytes(&b) != p.chain.oracles_sha256
+    {
+        errors.push("chain.oracles_sha256 mismatch".into());
     }
     match &p.syscall_audit {
         Some(audit) => {
@@ -317,6 +318,33 @@ pub fn verify_receipt(
         }
     }
 
+    // 4b. Optional contract pinning check (--contract)
+    if let Some(cpath) = contract_path {
+        match sha256_file(cpath) {
+            Ok(actual) => {
+                if actual != p.chain.contract_sha256 {
+                    errors.push(format!(
+                        "contract mismatch: receipt ran under sha256:{}, expected {} (sha256:{})",
+                        short_hex(&p.chain.contract_sha256, 16),
+                        cpath.display(),
+                        short_hex(&actual, 16)
+                    ));
+                } else {
+                    notes.push(format!(
+                        "contract '{}' sha256 pinned ({})",
+                        cpath.display(),
+                        short_hex(&actual, 16)
+                    ));
+                }
+            }
+            Err(e) => errors.push(format!(
+                "unable to hash contract '{}': {}",
+                cpath.display(),
+                e
+            )),
+        }
+    }
+
     // 5. Optional live workspace + artifact drift check
     if let Some(ws) = check_workspace {
         match snapshot_workspace(ws, &p.ignore_globs) {
@@ -336,7 +364,7 @@ pub fn verify_receipt(
 
         for art in &p.artifacts {
             if let Some(ref expected_hash) = art.sha256 {
-                match safe_workspace_join(ws, &art.path) {
+                match safe_workspace_existing_file(ws, &art.path) {
                     Ok(full) => match sha256_file(&full) {
                         Ok(actual) if &actual == expected_hash => {
                             notes.push(format!("artifact '{}' sha256 verified", art.path));
@@ -493,18 +521,27 @@ pub fn diff_receipts(a: &ReceiptEnvelope, b: &ReceiptEnvelope) -> String {
         format!("{:+.1}%", delta)
     };
 
+    let integrity_tag = |env: &ReceiptEnvelope| -> &'static str {
+        match verify_receipt(env, None, None, None, true) {
+            Ok(_) => "INTACT",
+            Err(_) => "TAMPERED!",
+        }
+    };
+
     let mut out = String::new();
     out.push_str("=== ReceiptGate Differential Comparison (A -> B) ===\n");
     out.push_str(&format!(
-        "A: {} [{}] ({})\n",
+        "A: {} [{}|{}] ({})\n",
         pa.contract_name,
         pa.verdict,
+        integrity_tag(a),
         short_hex(&a.receipt_sha256, 16)
     ));
     out.push_str(&format!(
-        "B: {} [{}] ({})\n",
+        "B: {} [{}|{}] ({})\n",
         pb.contract_name,
         pb.verdict,
+        integrity_tag(b),
         short_hex(&b.receipt_sha256, 16)
     ));
     out.push_str(&format!("Cmd A: {}\n", pa.execution.argv.join(" ")));

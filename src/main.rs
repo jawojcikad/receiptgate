@@ -85,9 +85,9 @@ SUBCOMMANDS:
           --no-trace            Disable auto-tracing (contract syscall rules fail closed)
           --quiet               Do not echo child stdout/stderr to terminal
 
-    verify <receipt.json> [--pubkey <path>] [--check-workspace <dir>] [--allow-fail]
+    verify <receipt.json> [--pubkey <path>] [--contract <path>] [--check-workspace <dir>] [--allow-fail]
         Offline cryptographic verification of hash chain, verdict integrity,
-        Ed25519 attestation, and optional live workspace/artifact drift.
+        Ed25519 attestation, pinned contract hash, and optional live workspace/artifact drift.
         Fails closed if receipt verdict is FAIL unless --allow-fail is passed.
 
     diff <receipt_a.json> <receipt_b.json>
@@ -213,6 +213,7 @@ fn create_private_trace_dir() -> Result<(PathBuf, PathBuf), String> {
 
 fn cmd_run(args: &[String]) -> Result<u8, String> {
     let mut contract_path = PathBuf::from("receiptgate.toml");
+    let mut explicit_contract = false;
     let mut workspace = env::current_dir().map_err(|e| format!("cwd error: {}", e))?;
     let mut out_path = PathBuf::from("run.receipt.json");
     let mut summary_md_path: Option<PathBuf> = None;
@@ -232,6 +233,7 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
             "--contract" => {
                 i += 1;
                 contract_path = PathBuf::from(args.get(i).ok_or("--contract requires a path")?);
+                explicit_contract = true;
             }
             "--workspace" => {
                 i += 1;
@@ -272,6 +274,12 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
 
     let workspace = fs::canonicalize(&workspace)
         .map_err(|e| format!("invalid workspace {}: {}", workspace.display(), e))?;
+    if !explicit_contract && !contract_path.exists() {
+        let ws_contract = workspace.join("receiptgate.toml");
+        if ws_contract.exists() {
+            contract_path = ws_contract;
+        }
+    }
     let (contract, contract_raw) = Contract::load(&contract_path)?;
     let signing_key = match &sign_key_path {
         Some(p) => Some(load_signing_key(p)?),
@@ -361,10 +369,10 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
         signing_key.as_ref(),
     )?;
 
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
-        }
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
     }
     let json = serde_json::to_string_pretty(&receipt)
         .map_err(|e| format!("failed to serialize receipt JSON: {}", e))?;
@@ -392,6 +400,7 @@ fn cmd_verify(args: &[String]) -> Result<u8, String> {
     }
     let receipt_path = PathBuf::from(&args[0]);
     let mut pubkey: Option<PathBuf> = None;
+    let mut contract: Option<PathBuf> = None;
     let mut check_workspace: Option<PathBuf> = None;
     let mut allow_fail = false;
 
@@ -401,6 +410,12 @@ fn cmd_verify(args: &[String]) -> Result<u8, String> {
             "--pubkey" => {
                 i += 1;
                 pubkey = Some(PathBuf::from(args.get(i).ok_or("--pubkey requires a path")?));
+            }
+            "--contract" => {
+                i += 1;
+                contract = Some(PathBuf::from(
+                    args.get(i).ok_or("--contract requires a path")?,
+                ));
             }
             "--check-workspace" => {
                 i += 1;
@@ -422,6 +437,7 @@ fn cmd_verify(args: &[String]) -> Result<u8, String> {
     match verify_receipt(
         &envelope,
         pubkey.as_deref(),
+        contract.as_deref(),
         check_workspace.as_deref(),
         allow_fail,
     ) {
@@ -592,6 +608,7 @@ mod tests {
         f1.insert(
             "a.bin".into(),
             snapshot::FileEntry {
+                kind: "F".into(),
                 sha256: "aaa".into(),
                 bytes: 100_000,
                 executable: false,
@@ -601,6 +618,7 @@ mod tests {
         f2.insert(
             "a.bin".into(),
             snapshot::FileEntry {
+                kind: "F".into(),
                 sha256: "bbb".into(),
                 bytes: 100_000,
                 executable: false,
@@ -669,17 +687,54 @@ mod tests {
         .unwrap();
 
         // Default verify must fail closed on verdict=FAIL
-        assert!(verify_receipt(&env, None, None, false).is_err());
+        assert!(verify_receipt(&env, None, None, None, false).is_err());
         // Explicit --allow-fail accepts authentic FAIL receipt
-        assert!(verify_receipt(&env, None, None, true).is_ok());
+        assert!(verify_receipt(&env, None, None, None, true).is_ok());
 
         // Short UTF-8 hash tampering must return Err, NOT panic
         let mut malformed = env.clone();
         malformed.receipt_sha256 = "🔥🔥".into();
-        assert!(verify_receipt(&malformed, None, None, true).is_err());
+        assert!(verify_receipt(&malformed, None, None, None, true).is_err());
         // Formatting summary/diff on short UTF-8 hashes must also not panic
         let _ = render_markdown_summary(&malformed);
         let _ = diff_receipts(&malformed, &env);
+    }
+
+    #[test]
+    fn test_strace_tracks_chdir_and_unlink_rename_outside_workspace() {
+        let sample = r#"
+2001 chdir("/tmp") = 0
+2001 openat(AT_FDCWD, "sneaky.txt", O_WRONLY|O_CREAT, 0644) = 3
+2001 unlinkat(AT_FDCWD, "victim.txt", 0) = 0
+2001 renameat2(AT_FDCWD, "a", AT_FDCWD, "b", 0) = 0
+"#;
+        let audit = trace::parse_strace_text(sample, Path::new("/workspace"));
+        assert!(audit.external_writes.contains(&"/tmp/sneaky.txt".to_string()));
+        assert!(audit.external_writes.contains(&"/tmp/victim.txt".to_string()));
+        assert!(audit.external_writes.contains(&"/tmp/b".to_string()));
+    }
+
+    #[test]
+    fn test_symlink_vs_regular_file_merkle_cannot_collide_and_escape_blocked() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("rg-sym-test-{}", random_hex(6).unwrap()));
+        let ws1 = base.join("ws1");
+        let ws2 = base.join("ws2");
+        fs::create_dir_all(&ws1).unwrap();
+        fs::create_dir_all(&ws2).unwrap();
+
+        fs::write(ws1.join("x"), "/etc/hosts").unwrap();
+        symlink("/etc/hosts", ws2.join("x")).unwrap();
+
+        let s1 = snapshot_workspace(&ws1, &[]).unwrap();
+        let s2 = snapshot_workspace(&ws2, &[]).unwrap();
+        assert_ne!(s1.merkle_root_sha256, s2.merkle_root_sha256);
+
+        // Symlink pointing outside workspace must be blocked by safe_workspace_existing_file
+        assert!(snapshot::safe_workspace_existing_file(&ws2, "x").is_err());
+        assert!(snapshot::safe_workspace_existing_file(&ws1, "x").is_ok());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileEntry {
+    pub kind: String,
     pub sha256: String,
     pub bytes: u64,
     pub executable: bool,
@@ -93,6 +94,23 @@ pub fn safe_workspace_join(workspace: &Path, rel: &str) -> Result<PathBuf, Strin
     Ok(workspace.join(clean))
 }
 
+/// Resolves an existing file inside `workspace` and rejects symlinks escaping outside `workspace`.
+pub fn safe_workspace_existing_file(workspace: &Path, rel: &str) -> Result<PathBuf, String> {
+    let joined = safe_workspace_join(workspace, rel)?;
+    let canon_ws =
+        fs::canonicalize(workspace).map_err(|e| format!("cannot canonicalize workspace: {}", e))?;
+    let canon_target = fs::canonicalize(&joined)
+        .map_err(|e| format!("cannot resolve '{}': {}", rel, e))?;
+    if !canon_target.starts_with(&canon_ws) {
+        return Err(format!(
+            "symlink escape blocked: '{}' resolves outside workspace to '{}'",
+            rel,
+            canon_target.display()
+        ));
+    }
+    Ok(canon_target)
+}
+
 pub fn default_ignore_globs() -> Vec<String> {
     vec![
         ".git".to_string(),
@@ -126,12 +144,13 @@ pub fn snapshot_workspace(root: &Path, ignore_patterns: &[String]) -> Result<Tre
         .map_err(|e| format!("failed to snapshot workspace {}: {}", root.display(), e))?;
 
     let mut total_bytes: u64 = 0;
-    // Unambiguous length-prefixed canonical manifest (immune to newlines/nulls in filenames)
+    // Unambiguous length-prefixed & kind-tagged canonical manifest
     let mut manifest = String::new();
     for (rel, entry) in &files {
         total_bytes = total_bytes.saturating_add(entry.bytes);
         manifest.push_str(&format!(
-            "{}:{}|{}|{}|{}\n",
+            "{}:{}:{}|{}|{}|{}\n",
+            entry.kind,
             rel.len(),
             rel,
             entry.sha256,
@@ -170,11 +189,12 @@ fn walk_dir(
         let meta = fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() {
             let target = fs::read_link(&path)?;
-            let target_str = format!("symlink:{}", target.to_string_lossy());
+            let target_str = target.to_string_lossy();
             let hash = sha256_bytes(target_str.as_bytes());
             out.insert(
                 rel_str,
                 FileEntry {
+                    kind: "L".to_string(),
                     sha256: hash,
                     bytes: target_str.len() as u64,
                     executable: false,
@@ -188,6 +208,7 @@ fn walk_dir(
             out.insert(
                 rel_str,
                 FileEntry {
+                    kind: "F".to_string(),
                     sha256: hash,
                     bytes: meta.len(),
                     executable: (mode & 0o111) != 0,
@@ -254,7 +275,6 @@ pub fn diff_snapshots(before: &TreeSnapshot, after: &TreeSnapshot) -> TreeDiff {
             }
             Some(before_entry) => {
                 if before_entry != after_entry {
-                    // Count max(before, after) so same-length overwrites cannot evade byte caps
                     let impact = before_entry.bytes.max(after_entry.bytes).max(1);
                     total_changed_bytes = total_changed_bytes.saturating_add(impact);
                     modified.push(ModifiedFile {
