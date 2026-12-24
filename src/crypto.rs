@@ -1,0 +1,87 @@
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::Path;
+
+const SECRET_PREFIX: &str = "RECEIPTGATE-ED25519-SECRET-V1:";
+const PUBLIC_PREFIX: &str = "RECEIPTGATE-ED25519-PUBLIC-V1:";
+
+pub fn sha256_bytes(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hex::encode(hasher.finalize())
+}
+
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn generate_keypair() -> io::Result<(String, String)> {
+    let mut seed = [0u8; 32];
+    let mut urandom = File::open("/dev/urandom")?;
+    urandom.read_exact(&mut seed)?;
+    let signing = SigningKey::from_bytes(&seed);
+    let verifying = signing.verifying_key();
+    let secret_text = format!("{}{}\n", SECRET_PREFIX, hex::encode(signing.to_bytes()));
+    let public_text = format!("{}{}\n", PUBLIC_PREFIX, hex::encode(verifying.to_bytes()));
+    Ok((secret_text, public_text))
+}
+
+pub fn load_signing_key(path: &Path) -> Result<SigningKey, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read signing key {}: {}", path.display(), e))?;
+    let trimmed = raw.trim();
+    let hex_part = trimmed.strip_prefix(SECRET_PREFIX).unwrap_or(trimmed);
+    let bytes = hex::decode(hex_part)
+        .map_err(|e| format!("invalid hex in signing key {}: {}", path.display(), e))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "signing key must be exactly 32 bytes".to_string())?;
+    Ok(SigningKey::from_bytes(&arr))
+}
+
+pub fn load_verifying_key(path: &Path) -> Result<VerifyingKey, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read public key {}: {}", path.display(), e))?;
+    parse_verifying_key_str(&raw)
+}
+
+pub fn parse_verifying_key_str(raw: &str) -> Result<VerifyingKey, String> {
+    let trimmed = raw.trim();
+    let hex_part = trimmed.strip_prefix(PUBLIC_PREFIX).unwrap_or(trimmed);
+    let bytes = hex::decode(hex_part).map_err(|e| format!("invalid hex in public key: {}", e))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "public key must be exactly 32 bytes".to_string())?;
+    VerifyingKey::from_bytes(&arr).map_err(|e| format!("invalid Ed25519 public key: {}", e))
+}
+
+pub fn sign_message(key: &SigningKey, msg: &[u8]) -> (String, String) {
+    let sig = key.sign(msg);
+    let pub_hex = hex::encode(key.verifying_key().to_bytes());
+    let sig_hex = hex::encode(sig.to_bytes());
+    (pub_hex, sig_hex)
+}
+
+pub fn verify_signature(pub_hex: &str, sig_hex: &str, msg: &[u8]) -> Result<(), String> {
+    let vk = parse_verifying_key_str(pub_hex)?;
+    let sig_bytes =
+        hex::decode(sig_hex.trim()).map_err(|e| format!("invalid signature hex: {}", e))?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| "signature must be exactly 64 bytes".to_string())?;
+    let sig = Signature::from_bytes(&sig_arr);
+    vk.verify(msg, &sig)
+        .map_err(|_| "Ed25519 signature verification failed".to_string())
+}

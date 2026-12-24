@@ -1,0 +1,6 @@
+/target
+/.receiptgate
+*.receipt.json
+*.receipt.md
+*.priv
+*.log

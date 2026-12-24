@@ -1,0 +1,23 @@
+[package]
+name = "receiptgate"
+version = "0.1.0"
+edition = "2024"
+description = "Close-to-the-metal execution contracts, kernel resource guards, and cryptographically signed replay receipts."
+license = "MIT"
+
+[dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+globset = "0.4"
+hex = "0.4"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.8"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,236 @@
+use crate::crypto::{sha256_bytes, sha256_file};
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileEntry {
+    pub sha256: String,
+    pub bytes: u64,
+    pub executable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TreeSnapshot {
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub merkle_root_sha256: String,
+    #[serde(skip)]
+    pub files: BTreeMap<String, FileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModifiedFile {
+    pub path: String,
+    pub before_sha256: String,
+    pub after_sha256: String,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddedOrDeletedFile {
+    pub path: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TreeDiff {
+    pub added: Vec<AddedOrDeletedFile>,
+    pub modified: Vec<ModifiedFile>,
+    pub deleted: Vec<AddedOrDeletedFile>,
+    pub total_changed_bytes: u64,
+    pub diff_sha256: String,
+}
+
+impl TreeDiff {
+    pub fn all_changed_paths(&self) -> Vec<&str> {
+        let mut out = Vec::with_capacity(self.added.len() + self.modified.len() + self.deleted.len());
+        for a in &self.added {
+            out.push(a.path.as_str());
+        }
+        for m in &self.modified {
+            out.push(m.path.as_str());
+        }
+        for d in &self.deleted {
+            out.push(d.path.as_str());
+        }
+        out
+    }
+}
+
+pub fn default_ignore_globs() -> Vec<String> {
+    vec![
+        ".git".to_string(),
+        ".git/**".to_string(),
+        ".receiptgate".to_string(),
+        ".receiptgate/**".to_string(),
+        "target".to_string(),
+        "target/**".to_string(),
+        "node_modules".to_string(),
+        "node_modules/**".to_string(),
+        "*.receipt.json".to_string(),
+        "*.receipt.md".to_string(),
+    ]
+}
+
+pub fn build_globset(patterns: &[String]) -> Result<GlobSet, String> {
+    let mut builder = GlobSetBuilder::new();
+    for pat in patterns {
+        let glob = Glob::new(pat).map_err(|e| format!("invalid glob '{}': {}", pat, e))?;
+        builder.add(glob);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("failed to compile globset: {}", e))
+}
+
+pub fn snapshot_workspace(root: &Path, ignore_patterns: &[String]) -> Result<TreeSnapshot, String> {
+    let ignores = build_globset(ignore_patterns)?;
+    let mut files = BTreeMap::new();
+    walk_dir(root, root, &ignores, &mut files)
+        .map_err(|e| format!("failed to snapshot workspace {}: {}", root.display(), e))?;
+
+    let mut total_bytes: u64 = 0;
+    let mut manifest = String::new();
+    for (rel, entry) in &files {
+        total_bytes = total_bytes.saturating_add(entry.bytes);
+        manifest.push_str(rel);
+        manifest.push('\0');
+        manifest.push_str(&entry.sha256);
+        manifest.push('\0');
+        manifest.push_str(&entry.bytes.to_string());
+        manifest.push('\0');
+        manifest.push(if entry.executable { 'x' } else { '-' });
+        manifest.push('\n');
+    }
+
+    let merkle_root_sha256 = sha256_bytes(manifest.as_bytes());
+    Ok(TreeSnapshot {
+        file_count: files.len(),
+        total_bytes,
+        merkle_root_sha256,
+        files,
+    })
+}
+
+fn walk_dir(
+    root: &Path,
+    dir: &Path,
+    ignores: &GlobSet,
+    out: &mut BTreeMap<String, FileEntry>,
+) -> io::Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let path = entry.path();
+        let rel_path = path.strip_prefix(root).unwrap_or(&path);
+        let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+
+        if ignores.is_match(&rel_str) {
+            continue;
+        }
+
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&path)?;
+            let target_str = format!("symlink:{}", target.to_string_lossy());
+            let hash = sha256_bytes(target_str.as_bytes());
+            out.insert(
+                rel_str,
+                FileEntry {
+                    sha256: hash,
+                    bytes: target_str.len() as u64,
+                    executable: false,
+                },
+            );
+        } else if meta.is_dir() {
+            walk_dir(root, &path, ignores, out)?;
+        } else if meta.is_file() {
+            let hash = sha256_file(&path)?;
+            let mode = meta.permissions().mode();
+            out.insert(
+                rel_str,
+                FileEntry {
+                    sha256: hash,
+                    bytes: meta.len(),
+                    executable: (mode & 0o111) != 0,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn diff_snapshots(before: &TreeSnapshot, after: &TreeSnapshot) -> TreeDiff {
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    let mut deleted = Vec::new();
+    let mut total_changed_bytes: u64 = 0;
+
+    for (path, after_entry) in &after.files {
+        match before.files.get(path) {
+            None => {
+                total_changed_bytes = total_changed_bytes.saturating_add(after_entry.bytes);
+                added.push(AddedOrDeletedFile {
+                    path: path.clone(),
+                    sha256: after_entry.sha256.clone(),
+                    bytes: after_entry.bytes,
+                });
+            }
+            Some(before_entry) => {
+                if before_entry != after_entry {
+                    let delta = before_entry.bytes.abs_diff(after_entry.bytes).max(1);
+                    total_changed_bytes = total_changed_bytes.saturating_add(delta);
+                    modified.push(ModifiedFile {
+                        path: path.clone(),
+                        before_sha256: before_entry.sha256.clone(),
+                        after_sha256: after_entry.sha256.clone(),
+                        before_bytes: before_entry.bytes,
+                        after_bytes: after_entry.bytes,
+                    });
+                }
+            }
+        }
+    }
+
+    for (path, before_entry) in &before.files {
+        if !after.files.contains_key(path) {
+            total_changed_bytes = total_changed_bytes.saturating_add(before_entry.bytes);
+            deleted.push(AddedOrDeletedFile {
+                path: path.clone(),
+                sha256: before_entry.sha256.clone(),
+                bytes: before_entry.bytes,
+            });
+        }
+    }
+
+    let mut canonical = String::new();
+    for a in &added {
+        canonical.push_str(&format!("A\t{}\t{}\t{}\n", a.path, a.sha256, a.bytes));
+    }
+    for m in &modified {
+        canonical.push_str(&format!(
+            "M\t{}\t{}\t{}\t{}\t{}\n",
+            m.path, m.before_sha256, m.after_sha256, m.before_bytes, m.after_bytes
+        ));
+    }
+    for d in &deleted {
+        canonical.push_str(&format!("D\t{}\t{}\t{}\n", d.path, d.sha256, d.bytes));
+    }
+    let diff_sha256 = sha256_bytes(canonical.as_bytes());
+
+    TreeDiff {
+        added,
+        modified,
+        deleted,
+        total_changed_bytes,
+        diff_sha256,
+    }
+}

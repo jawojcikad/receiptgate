@@ -1,0 +1,695 @@
+use crate::crypto::sha256_file;
+use crate::runner::{ExecOutcome, run_measured};
+use crate::snapshot::{TreeDiff, build_globset, default_ignore_globs};
+use crate::trace::SyscallAudit;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_exit_codes() -> Vec<i32> {
+    vec![0]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Contract {
+    pub name: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default = "default_true")]
+    pub use_default_ignores: bool,
+    #[serde(default)]
+    pub ignore_globs: Vec<String>,
+    #[serde(default)]
+    pub requires: RequiresSpec,
+    #[serde(default)]
+    pub budget: BudgetSpec,
+    #[serde(default)]
+    pub ensures: EnsuresSpec,
+    #[serde(default)]
+    pub oracle: Vec<OracleSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RequiresSpec {
+    #[serde(default)]
+    pub git_clean: Option<bool>,
+    #[serde(default)]
+    pub required_files: Vec<String>,
+    #[serde(default)]
+    pub pinned_hashes: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BudgetSpec {
+    #[serde(default)]
+    pub max_wall_ms: Option<u64>,
+    #[serde(default)]
+    pub max_peak_rss_kb: Option<u64>,
+    #[serde(default)]
+    pub max_user_ms: Option<u64>,
+    #[serde(default)]
+    pub max_sys_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactBudget {
+    pub path: String,
+    pub max_bytes: u64,
+    #[serde(default = "default_true")]
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnsuresSpec {
+    #[serde(default = "default_exit_codes")]
+    pub allow_exit_codes: Vec<i32>,
+    #[serde(default)]
+    pub allow_write_globs: Vec<String>,
+    #[serde(default)]
+    pub deny_write_globs: Vec<String>,
+    #[serde(default)]
+    pub max_files_added: Option<usize>,
+    #[serde(default)]
+    pub max_files_modified: Option<usize>,
+    #[serde(default)]
+    pub max_files_deleted: Option<usize>,
+    #[serde(default)]
+    pub max_total_changed_bytes: Option<u64>,
+    #[serde(default)]
+    pub artifact_budgets: Vec<ArtifactBudget>,
+    #[serde(default)]
+    pub deny_network: Option<bool>,
+    #[serde(default)]
+    pub deny_exec: Vec<String>,
+    #[serde(default)]
+    pub deny_external_writes: Option<bool>,
+}
+
+impl Default for EnsuresSpec {
+    fn default() -> Self {
+        Self {
+            allow_exit_codes: default_exit_codes(),
+            allow_write_globs: Vec::new(),
+            deny_write_globs: Vec::new(),
+            max_files_added: None,
+            max_files_modified: None,
+            max_files_deleted: None,
+            max_total_changed_bytes: None,
+            artifact_budgets: Vec::new(),
+            deny_network: None,
+            deny_exec: Vec::new(),
+            deny_external_writes: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OracleSpec {
+    pub name: String,
+    pub cmd: Vec<String>,
+    #[serde(default = "default_exit_codes")]
+    pub allow_exit_codes: Vec<i32>,
+    #[serde(default)]
+    pub max_wall_ms: Option<u64>,
+    #[serde(default)]
+    pub max_peak_rss_kb: Option<u64>,
+    #[serde(default = "default_true")]
+    pub required: bool,
+    #[serde(default)]
+    pub match_stdout_of: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckResult {
+    pub phase: String,
+    pub rule: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactMeasurement {
+    pub path: String,
+    pub exists: bool,
+    pub bytes: Option<u64>,
+    pub sha256: Option<String>,
+    pub max_bytes: u64,
+    pub within_budget: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OracleResult {
+    pub name: String,
+    pub required: bool,
+    pub passed: bool,
+    pub outcome: ExecOutcome,
+    pub matched_oracle: Option<String>,
+    pub divergence_detail: Option<String>,
+}
+
+impl Contract {
+    pub fn load(path: &Path) -> Result<(Self, String), String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read contract {}: {}", path.display(), e))?;
+        let parsed: Contract = toml::from_str(&raw)
+            .map_err(|e| format!("failed to parse TOML contract {}: {}", path.display(), e))?;
+        Ok((parsed, raw))
+    }
+
+    pub fn effective_ignore_globs(&self) -> Vec<String> {
+        let mut out = if self.use_default_ignores {
+            default_ignore_globs()
+        } else {
+            Vec::new()
+        };
+        out.extend(self.ignore_globs.iter().cloned());
+        out
+    }
+
+    pub fn needs_syscall_trace(&self) -> bool {
+        self.ensures.deny_network.unwrap_or(false)
+            || !self.ensures.deny_exec.is_empty()
+            || self.ensures.deny_external_writes.unwrap_or(false)
+    }
+}
+
+pub fn evaluate_requires(contract: &Contract, workspace: &Path) -> Vec<CheckResult> {
+    let mut checks = Vec::new();
+
+    if contract.requires.git_clean == Some(true) {
+        let output = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(workspace)
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                let dirty = String::from_utf8_lossy(&out.stdout);
+                let clean = dirty.trim().is_empty();
+                checks.push(CheckResult {
+                    phase: "requires".into(),
+                    rule: "requires.git_clean".into(),
+                    passed: clean,
+                    detail: if clean {
+                        "working tree is clean".into()
+                    } else {
+                        format!(
+                            "dirty working tree ({} entries)",
+                            dirty.lines().count()
+                        )
+                    },
+                });
+            }
+            Ok(out) => checks.push(CheckResult {
+                phase: "requires".into(),
+                rule: "requires.git_clean".into(),
+                passed: false,
+                detail: format!("git status failed with status {}", out.status),
+            }),
+            Err(e) => checks.push(CheckResult {
+                phase: "requires".into(),
+                rule: "requires.git_clean".into(),
+                passed: false,
+                detail: format!("failed to run git: {}", e),
+            }),
+        }
+    }
+
+    for rel in &contract.requires.required_files {
+        let p = workspace.join(rel);
+        let exists = p.exists();
+        checks.push(CheckResult {
+            phase: "requires".into(),
+            rule: format!("requires.required_files:{}", rel),
+            passed: exists,
+            detail: if exists {
+                "file present".into()
+            } else {
+                format!("missing required file '{}'", rel)
+            },
+        });
+    }
+
+    for (rel, expected_hash) in &contract.requires.pinned_hashes {
+        let p = workspace.join(rel);
+        let expected = expected_hash
+            .strip_prefix("sha256:")
+            .unwrap_or(expected_hash)
+            .to_lowercase();
+        match sha256_file(&p) {
+            Ok(actual) => {
+                let ok = actual == expected;
+                checks.push(CheckResult {
+                    phase: "requires".into(),
+                    rule: format!("requires.pinned_hashes:{}", rel),
+                    passed: ok,
+                    detail: if ok {
+                        format!("sha256 matched ({})", &actual[..12])
+                    } else {
+                        format!("expected sha256:{}, got sha256:{}", expected, actual)
+                    },
+                });
+            }
+            Err(e) => checks.push(CheckResult {
+                phase: "requires".into(),
+                rule: format!("requires.pinned_hashes:{}", rel),
+                passed: false,
+                detail: format!("unable to hash '{}': {}", rel, e),
+            }),
+        }
+    }
+
+    checks
+}
+
+pub fn evaluate_budget(contract: &Contract, outcome: &ExecOutcome) -> Vec<CheckResult> {
+    let mut checks = Vec::new();
+    let ru = &outcome.rusage;
+
+    if let Some(limit) = contract.budget.max_wall_ms {
+        let ok = !outcome.timed_out && ru.wall_ms <= limit;
+        checks.push(CheckResult {
+            phase: "budget".into(),
+            rule: "budget.max_wall_ms".into(),
+            passed: ok,
+            detail: format!("wall={}ms (limit={}ms, timed_out={})", ru.wall_ms, limit, outcome.timed_out),
+        });
+    }
+
+    if let Some(limit) = contract.budget.max_peak_rss_kb {
+        let ok = ru.peak_rss_kb <= limit;
+        checks.push(CheckResult {
+            phase: "budget".into(),
+            rule: "budget.max_peak_rss_kb".into(),
+            passed: ok,
+            detail: format!("peak_rss={} KiB (limit={} KiB)", ru.peak_rss_kb, limit),
+        });
+    }
+
+    if let Some(limit) = contract.budget.max_user_ms {
+        let ok = ru.user_ms <= limit;
+        checks.push(CheckResult {
+            phase: "budget".into(),
+            rule: "budget.max_user_ms".into(),
+            passed: ok,
+            detail: format!("user_cpu={}ms (limit={}ms)", ru.user_ms, limit),
+        });
+    }
+
+    if let Some(limit) = contract.budget.max_sys_ms {
+        let ok = ru.sys_ms <= limit;
+        checks.push(CheckResult {
+            phase: "budget".into(),
+            rule: "budget.max_sys_ms".into(),
+            passed: ok,
+            detail: format!("sys_cpu={}ms (limit={}ms)", ru.sys_ms, limit),
+        });
+    }
+
+    checks
+}
+
+pub fn evaluate_ensures(
+    contract: &Contract,
+    workspace: &Path,
+    outcome: &ExecOutcome,
+    diff: &TreeDiff,
+    trace: Option<&SyscallAudit>,
+) -> Result<(Vec<CheckResult>, Vec<ArtifactMeasurement>), String> {
+    let mut checks = Vec::new();
+    let ens = &contract.ensures;
+
+    // 1. Exit code check
+    let exit_ok = !outcome.timed_out
+        && outcome
+            .exit_code
+            .map(|c| ens.allow_exit_codes.contains(&c))
+            .unwrap_or(false);
+    checks.push(CheckResult {
+        phase: "ensures".into(),
+        rule: "ensures.allow_exit_codes".into(),
+        passed: exit_ok,
+        detail: format!(
+            "exit_code={:?}, signal={:?}, allowed={:?}",
+            outcome.exit_code, outcome.signal, ens.allow_exit_codes
+        ),
+    });
+
+    // 2. Write path boundaries
+    let changed_paths = diff.all_changed_paths();
+    if !ens.allow_write_globs.is_empty() {
+        let allow_set = build_globset(&ens.allow_write_globs)?;
+        let violations: Vec<&&str> = changed_paths
+            .iter()
+            .filter(|p| !allow_set.is_match(**p))
+            .collect();
+        let ok = violations.is_empty();
+        checks.push(CheckResult {
+            phase: "ensures".into(),
+            rule: "ensures.allow_write_globs".into(),
+            passed: ok,
+            detail: if ok {
+                format!("all {} changed path(s) within allowed globs", changed_paths.len())
+            } else {
+                format!("disallowed writes outside allowlist: {:?}", violations)
+            },
+        });
+    }
+
+    if !ens.deny_write_globs.is_empty() {
+        let deny_set = build_globset(&ens.deny_write_globs)?;
+        let violations: Vec<&&str> = changed_paths
+            .iter()
+            .filter(|p| deny_set.is_match(**p))
+            .collect();
+        let ok = violations.is_empty();
+        checks.push(CheckResult {
+            phase: "ensures".into(),
+            rule: "ensures.deny_write_globs".into(),
+            passed: ok,
+            detail: if ok {
+                "no protected paths modified".into()
+            } else {
+                format!("protected path(s) modified: {:?}", violations)
+            },
+        });
+    }
+
+    // 3. Diff count / byte ceilings
+    if let Some(max) = ens.max_files_added {
+        let ok = diff.added.len() <= max;
+        checks.push(CheckResult {
+            phase: "ensures".into(),
+            rule: "ensures.max_files_added".into(),
+            passed: ok,
+            detail: format!("added={} (limit={})", diff.added.len(), max),
+        });
+    }
+    if let Some(max) = ens.max_files_modified {
+        let ok = diff.modified.len() <= max;
+        checks.push(CheckResult {
+            phase: "ensures".into(),
+            rule: "ensures.max_files_modified".into(),
+            passed: ok,
+            detail: format!("modified={} (limit={})", diff.modified.len(), max),
+        });
+    }
+    if let Some(max) = ens.max_files_deleted {
+        let ok = diff.deleted.len() <= max;
+        checks.push(CheckResult {
+            phase: "ensures".into(),
+            rule: "ensures.max_files_deleted".into(),
+            passed: ok,
+            detail: format!("deleted={} (limit={})", diff.deleted.len(), max),
+        });
+    }
+    if let Some(max) = ens.max_total_changed_bytes {
+        let ok = diff.total_changed_bytes <= max;
+        checks.push(CheckResult {
+            phase: "ensures".into(),
+            rule: "ensures.max_total_changed_bytes".into(),
+            passed: ok,
+            detail: format!("changed_bytes={} (limit={})", diff.total_changed_bytes, max),
+        });
+    }
+
+    // 4. Artifact byte budgets (e.g., ELF binary size ceiling)
+    let mut artifacts = Vec::new();
+    for ab in &ens.artifact_budgets {
+        let full = workspace.join(&ab.path);
+        match fs::metadata(&full) {
+            Ok(meta) if meta.is_file() => {
+                let bytes = meta.len();
+                let hash = sha256_file(&full).ok();
+                let within = bytes <= ab.max_bytes;
+                artifacts.push(ArtifactMeasurement {
+                    path: ab.path.clone(),
+                    exists: true,
+                    bytes: Some(bytes),
+                    sha256: hash,
+                    max_bytes: ab.max_bytes,
+                    within_budget: within,
+                });
+                checks.push(CheckResult {
+                    phase: "ensures".into(),
+                    rule: format!("ensures.artifact_budget:{}", ab.path),
+                    passed: within,
+                    detail: format!("size={} bytes (limit={} bytes)", bytes, ab.max_bytes),
+                });
+            }
+            _ => {
+                let ok = !ab.required;
+                artifacts.push(ArtifactMeasurement {
+                    path: ab.path.clone(),
+                    exists: false,
+                    bytes: None,
+                    sha256: None,
+                    max_bytes: ab.max_bytes,
+                    within_budget: ok,
+                });
+                checks.push(CheckResult {
+                    phase: "ensures".into(),
+                    rule: format!("ensures.artifact_budget:{}", ab.path),
+                    passed: ok,
+                    detail: if ab.required {
+                        format!("required artifact '{}' not found", ab.path)
+                    } else {
+                        format!("optional artifact '{}' not present", ab.path)
+                    },
+                });
+            }
+        }
+    }
+
+    // 5. Kernel syscall boundary invariants (fail closed when trace missing)
+    if ens.deny_network == Some(true) {
+        match trace {
+            Some(t) => {
+                let ok = t.network_connects.is_empty();
+                checks.push(CheckResult {
+                    phase: "ensures".into(),
+                    rule: "ensures.deny_network".into(),
+                    passed: ok,
+                    detail: if ok {
+                        "zero AF_INET/AF_INET6 connect() calls observed".into()
+                    } else {
+                        format!("network connect(s) detected: {:?}", t.network_connects)
+                    },
+                });
+            }
+            None => checks.push(CheckResult {
+                phase: "ensures".into(),
+                rule: "ensures.deny_network".into(),
+                passed: false,
+                detail: "FAIL-CLOSED: deny_network requires --trace (kernel syscall audit)".into(),
+            }),
+        }
+    }
+
+    if !ens.deny_exec.is_empty() {
+        match trace {
+            Some(t) => {
+                let mut forbidden = Vec::new();
+                for bin in &t.execs {
+                    let base = Path::new(bin)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(bin);
+                    if ens.deny_exec.iter().any(|d| d == bin || d == base) {
+                        forbidden.push(bin.clone());
+                    }
+                }
+                let ok = forbidden.is_empty();
+                checks.push(CheckResult {
+                    phase: "ensures".into(),
+                    rule: "ensures.deny_exec".into(),
+                    passed: ok,
+                    detail: if ok {
+                        format!("checked {} unique execve binary paths; none forbidden", t.execs.len())
+                    } else {
+                        format!("forbidden executable(s) invoked: {:?}", forbidden)
+                    },
+                });
+            }
+            None => checks.push(CheckResult {
+                phase: "ensures".into(),
+                rule: "ensures.deny_exec".into(),
+                passed: false,
+                detail: "FAIL-CLOSED: deny_exec requires --trace (kernel syscall audit)".into(),
+            }),
+        }
+    }
+
+    if ens.deny_external_writes == Some(true) {
+        match trace {
+            Some(t) => {
+                let ok = t.external_writes.is_empty();
+                checks.push(CheckResult {
+                    phase: "ensures".into(),
+                    rule: "ensures.deny_external_writes".into(),
+                    passed: ok,
+                    detail: if ok {
+                        "zero writes outside workspace root observed".into()
+                    } else {
+                        format!("external write(s) detected: {:?}", t.external_writes)
+                    },
+                });
+            }
+            None => checks.push(CheckResult {
+                phase: "ensures".into(),
+                rule: "ensures.deny_external_writes".into(),
+                passed: false,
+                detail: "FAIL-CLOSED: deny_external_writes requires --trace".into(),
+            }),
+        }
+    }
+
+    Ok((checks, artifacts))
+}
+
+pub fn run_oracles(
+    contract: &Contract,
+    workspace: &Path,
+) -> Result<(Vec<OracleResult>, Vec<CheckResult>), String> {
+    let mut results = Vec::new();
+    let mut checks = Vec::new();
+    let mut stdout_hashes: HashMap<String, String> = HashMap::new();
+
+    for spec in &contract.oracle {
+        let outcome = run_measured(&spec.cmd, workspace, spec.max_wall_ms, false)?;
+        let exit_ok = !outcome.timed_out
+            && outcome
+                .exit_code
+                .map(|c| spec.allow_exit_codes.contains(&c))
+                .unwrap_or(false);
+        let wall_ok = spec
+            .max_wall_ms
+            .map(|l| !outcome.timed_out && outcome.rusage.wall_ms <= l)
+            .unwrap_or(true);
+        let rss_ok = spec
+            .max_peak_rss_kb
+            .map(|l| outcome.rusage.peak_rss_kb <= l)
+            .unwrap_or(true);
+
+        let mut diff_ok = true;
+        let mut divergence_detail = None;
+        if let Some(ref target_name) = spec.match_stdout_of {
+            match stdout_hashes.get(target_name) {
+                Some(ref_hash) => {
+                    if ref_hash != &outcome.stdout.sha256 {
+                        diff_ok = false;
+                        divergence_detail = Some(format!(
+                            "DIVERGENCE vs '{}': expected stdout sha256:{}, got sha256:{}",
+                            target_name,
+                            &ref_hash[..12],
+                            &outcome.stdout.sha256[..12]
+                        ));
+                    } else {
+                        divergence_detail = Some(format!(
+                            "byte-exact stdout match with '{}' ({})",
+                            target_name,
+                            &ref_hash[..12]
+                        ));
+                    }
+                }
+                None => {
+                    diff_ok = false;
+                    divergence_detail = Some(format!(
+                        "reference oracle '{}' not found earlier in contract",
+                        target_name
+                    ));
+                }
+            }
+        }
+
+        stdout_hashes.insert(spec.name.clone(), outcome.stdout.sha256.clone());
+
+        let passed = exit_ok && wall_ok && rss_ok && diff_ok;
+        let effective_pass = passed || !spec.required;
+
+        let mut detail = format!(
+            "exit={:?} wall={}ms rss={}KiB",
+            outcome.exit_code, outcome.rusage.wall_ms, outcome.rusage.peak_rss_kb
+        );
+        if let Some(ref d) = divergence_detail {
+            detail.push_str(&format!(" | {}", d));
+        }
+        if !passed && !spec.required {
+            detail.push_str(" (non-required oracle)");
+        }
+
+        checks.push(CheckResult {
+            phase: "oracle".into(),
+            rule: format!("oracle.{}", spec.name),
+            passed: effective_pass,
+            detail,
+        });
+
+        results.push(OracleResult {
+            name: spec.name.clone(),
+            required: spec.required,
+            passed,
+            outcome,
+            matched_oracle: spec.match_stdout_of.clone(),
+            divergence_detail,
+        });
+    }
+
+    Ok((results, checks))
+}
+
+pub fn starter_contract_toml() -> &'static str {
+    r#"# ReceiptGate Execution Contract (requires / budget / ensures / oracle)
+name = "default-release-gate"
+version = "0.1"
+use_default_ignores = true
+
+[requires]
+# git_clean = true
+required_files = []
+# [requires.pinned_hashes]
+# "receiptgate.toml" = "sha256:..."
+
+[budget]
+# Hard compute & memory scarcity guards measured directly via Linux wait4/rusage
+max_wall_ms = 60000
+max_peak_rss_kb = 524288 # 512 MiB
+
+[ensures]
+allow_exit_codes = [0]
+# allow_write_globs = ["src/**", "tests/**"]
+deny_write_globs = ["receiptgate.toml", ".github/**"]
+max_files_deleted = 10
+# Kernel boundary enforcement (enable with --trace):
+# deny_network = true
+# deny_exec = ["curl", "wget", "nc"]
+# deny_external_writes = true
+
+# Optional binary/artifact byte ceilings:
+# [[ensures.artifact_budgets]]
+# path = "target/release/mybin"
+# max_bytes = 2097152
+
+# Deterministic external verification oracles (run outside agent authority):
+# [[oracle]]
+# name = "unit_tests"
+# cmd = ["cargo", "test", "--quiet"]
+# max_wall_ms = 60000
+#
+# Differential oracle example (assert byte-exact stdout equivalence against another oracle):
+# [[oracle]]
+# name = "reference_impl"
+# cmd = ["./ref_tool", "input.dat"]
+#
+# [[oracle]]
+# name = "rust_rewrite"
+# cmd = ["./target/release/rust_tool", "input.dat"]
+# max_peak_rss_kb = 16384
+# match_stdout_of = "reference_impl"
+"#
+}

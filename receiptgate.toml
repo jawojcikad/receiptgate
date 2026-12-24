@@ -1,0 +1,27 @@
+# Dogfooding contract for ReceiptGate itself
+name = "receiptgate-self-check"
+version = "0.1"
+use_default_ignores = true
+
+[requires]
+required_files = ["Cargo.toml", "src/main.rs"]
+
+[budget]
+max_wall_ms = 60000
+max_peak_rss_kb = 1048576 # 1 GiB ceiling even for LTO cargo release
+
+[ensures]
+allow_exit_codes = [0]
+deny_write_globs = ["receiptgate.toml"]
+deny_network = true
+deny_exec = ["curl", "wget", "nc"]
+
+[[ensures.artifact_budgets]]
+path = "target/release/receiptgate"
+max_bytes = 2097152 # Hard 2 MiB ceiling on our own native ELF binary
+
+[[oracle]]
+name = "cargo_unit_tests"
+cmd = ["cargo", "test", "--quiet"]
+max_wall_ms = 30000
+max_peak_rss_kb = 524288
