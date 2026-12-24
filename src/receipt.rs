@@ -3,6 +3,7 @@ use crate::crypto::{
     load_verifying_key, sha256_bytes, sha256_file, short_hex, sign_receipt_hash,
     verify_receipt_signature,
 };
+use crate::isolate::SandboxInfo;
 use crate::runner::ExecOutcome;
 use crate::snapshot::{
     TreeDiff, TreeSnapshot, compute_diff_sha256, safe_workspace_existing_file, snapshot_workspace,
@@ -39,6 +40,8 @@ pub struct ReceiptPayload {
     pub post_snapshot: TreeSnapshot,
     pub tree_diff: TreeDiff,
     pub execution: ExecOutcome,
+    #[serde(default)]
+    pub sandbox: Option<SandboxInfo>,
     pub syscall_audit: Option<SyscallAudit>,
     pub artifacts: Vec<ArtifactMeasurement>,
     pub oracles: Vec<OracleResult>,
@@ -69,6 +72,7 @@ pub struct BuildReceiptInput {
     pub post_snapshot: TreeSnapshot,
     pub tree_diff: TreeDiff,
     pub execution: ExecOutcome,
+    pub sandbox: Option<SandboxInfo>,
     pub syscall_audit: Option<SyscallAudit>,
     pub artifacts: Vec<ArtifactMeasurement>,
     pub oracles: Vec<OracleResult>,
@@ -118,6 +122,7 @@ pub fn build_receipt(
         post_snapshot: input.post_snapshot,
         tree_diff: input.tree_diff,
         execution: input.execution,
+        sandbox: input.sandbox,
         syscall_audit: input.syscall_audit,
         artifacts: input.artifacts,
         oracles: input.oracles,
@@ -455,6 +460,16 @@ pub fn render_markdown_summary(env: &ReceiptEnvelope) -> String {
         p.tree_diff.deleted.len(),
         p.tree_diff.total_changed_bytes
     ));
+
+    if let Some(ref sb) = p.sandbox {
+        md.push_str("## Kernel Namespace Sandbox (`bwrap`)\n\n");
+        md.push_str(&format!(
+            "- **Namespaces:** `net={} pid={} ipc={} uts={}`\n",
+            sb.unshare_net, sb.unshare_pid, sb.unshare_ipc, sb.unshare_uts
+        ));
+        md.push_str(&format!("- **Masked paths:** `{:?}`\n", sb.masked_paths));
+        md.push_str(&format!("- **Env allowlist:** `{:?}`\n\n", sb.env_allowlist));
+    }
 
     if let Some(ref audit) = p.syscall_audit {
         md.push_str("## Kernel Syscall Audit (`strace`)\n\n");

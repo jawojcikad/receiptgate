@@ -1,4 +1,5 @@
 use crate::crypto::{sha256_file, short_hex};
+use crate::isolate::{SandboxInfo, SandboxSpec};
 use crate::runner::{ExecOutcome, run_measured};
 use crate::snapshot::{
     TreeDiff, build_globset, default_ignore_globs, safe_workspace_existing_file,
@@ -30,6 +31,8 @@ pub struct Contract {
     pub ignore_globs: Vec<String>,
     #[serde(default)]
     pub requires: RequiresSpec,
+    #[serde(default)]
+    pub sandbox: SandboxSpec,
     #[serde(default)]
     pub budget: BudgetSpec,
     #[serde(default)]
@@ -383,6 +386,7 @@ pub fn evaluate_ensures(
     outcome: &ExecOutcome,
     diff: &TreeDiff,
     trace: Option<&SyscallAudit>,
+    sandbox: Option<&SandboxInfo>,
 ) -> Result<(Vec<CheckResult>, Vec<ArtifactMeasurement>), String> {
     let mut checks = Vec::new();
     let ens = &contract.ensures;
@@ -569,10 +573,28 @@ pub fn evaluate_ensures(
         }
     }
 
-    // 5. Kernel syscall boundary invariants (fail closed when trace missing)
+    // 5. Kernel syscall & namespace boundary invariants (fail closed when enforcement missing)
     if ens.deny_network == Some(true) {
-        match trace {
-            Some(t) => {
+        let net_ns = sandbox.map(|s| s.unshare_net).unwrap_or(false);
+        match (trace, net_ns) {
+            (Some(t), true) => {
+                let ok = t.network_connects.is_empty();
+                checks.push(CheckResult {
+                    phase: "ensures".into(),
+                    rule: "ensures.deny_network".into(),
+                    passed: ok,
+                    detail: if ok {
+                        "enforced via --unshare-net AND zero AF_INET/AF_INET6 syscalls observed"
+                            .into()
+                    } else {
+                        format!(
+                            "network syscall(s) attempted inside --unshare-net: {:?}",
+                            t.network_connects
+                        )
+                    },
+                });
+            }
+            (Some(t), false) => {
                 let ok = t.network_connects.is_empty();
                 checks.push(CheckResult {
                     phase: "ensures".into(),
@@ -585,11 +607,18 @@ pub fn evaluate_ensures(
                     },
                 });
             }
-            None => checks.push(CheckResult {
+            (None, true) => checks.push(CheckResult {
+                phase: "ensures".into(),
+                rule: "ensures.deny_network".into(),
+                passed: true,
+                detail: "enforced at kernel boundary via isolated network namespace (--unshare-net)"
+                    .into(),
+            }),
+            (None, false) => checks.push(CheckResult {
                 phase: "ensures".into(),
                 rule: "ensures.deny_network".into(),
                 passed: false,
-                detail: "FAIL-CLOSED: deny_network requires --trace (kernel syscall audit)".into(),
+                detail: "FAIL-CLOSED: deny_network requires --trace or --isolate".into(),
             }),
         }
     }
@@ -632,8 +661,23 @@ pub fn evaluate_ensures(
     }
 
     if ens.deny_external_writes == Some(true) {
-        match trace {
-            Some(t) => {
+        let isolated = sandbox.is_some();
+        match (trace, isolated) {
+            (Some(t), true) => {
+                let ok = t.external_writes.is_empty();
+                checks.push(CheckResult {
+                    phase: "ensures".into(),
+                    rule: "ensures.deny_external_writes".into(),
+                    passed: ok,
+                    detail: if ok {
+                        "enforced via read-only namespace mounts AND zero external writes traced"
+                            .into()
+                    } else {
+                        format!("external write(s) attempted: {:?}", t.external_writes)
+                    },
+                });
+            }
+            (Some(t), false) => {
                 let ok = t.external_writes.is_empty();
                 checks.push(CheckResult {
                     phase: "ensures".into(),
@@ -646,11 +690,18 @@ pub fn evaluate_ensures(
                     },
                 });
             }
-            None => checks.push(CheckResult {
+            (None, true) => checks.push(CheckResult {
+                phase: "ensures".into(),
+                rule: "ensures.deny_external_writes".into(),
+                passed: true,
+                detail: "enforced at kernel VFS boundary via --isolate read-only mount namespace"
+                    .into(),
+            }),
+            (None, false) => checks.push(CheckResult {
                 phase: "ensures".into(),
                 rule: "ensures.deny_external_writes".into(),
                 passed: false,
-                detail: "FAIL-CLOSED: deny_external_writes requires --trace".into(),
+                detail: "FAIL-CLOSED: deny_external_writes requires --trace or --isolate".into(),
             }),
         }
     }

@@ -56,15 +56,32 @@ pub fn wrap_with_strace(argv: &[String], trace_file: &Path) -> Vec<String> {
     wrapped
 }
 
-pub fn parse_strace_file(trace_file: &Path, workspace_root: &Path) -> Result<SyscallAudit, String> {
+pub fn parse_strace_file(
+    trace_file: &Path,
+    workspace_root: &Path,
+    skip_bwrap_bootstrap: bool,
+) -> Result<SyscallAudit, String> {
     let raw = fs::read_to_string(trace_file)
         .map_err(|e| format!("failed to read strace log {}: {}", trace_file.display(), e))?;
     let canonical_root =
         fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
-    Ok(parse_strace_text(&raw, &canonical_root))
+    Ok(parse_strace_text_opts(
+        &raw,
+        &canonical_root,
+        skip_bwrap_bootstrap,
+    ))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_strace_text(raw: &str, canonical_root: &Path) -> SyscallAudit {
+    parse_strace_text_opts(raw, canonical_root, false)
+}
+
+pub fn parse_strace_text_opts(
+    raw: &str,
+    canonical_root: &Path,
+    skip_bwrap_bootstrap: bool,
+) -> SyscallAudit {
     let mut execs = BTreeSet::new();
     let mut network_connects = BTreeSet::new();
     let mut external_writes = BTreeSet::new();
@@ -103,8 +120,37 @@ pub fn parse_strace_text(raw: &str, canonical_root: &Path) -> SyscallAudit {
 
     // Track per-PID current working directory across chdir/fchdir
     let mut pid_cwds: HashMap<String, PathBuf> = HashMap::new();
+    // When wrapping bwrap, ignore bwrap's own namespace bootstrap syscalls until the first
+    // non-bwrap execve/execveat hands off to the sandboxed target process.
+    let mut active = !skip_bwrap_bootstrap;
+    let mut bwrap_pid: Option<String> = None;
 
     for (pid, call) in &complete_calls {
+        if !active {
+            if let Some(rest) = call
+                .strip_prefix("execve(")
+                .or_else(|| call.strip_prefix("execveat("))
+                && let Some(path) = extract_first_quoted(rest)
+            {
+                let base = Path::new(&path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&path);
+                if base == "bwrap" {
+                    bwrap_pid = Some(pid.clone());
+                    continue;
+                }
+                // First non-bwrap execve starts target execution!
+                active = true;
+            } else {
+                continue;
+            }
+        }
+        // Ignore any trailing teardown syscalls from the host bwrap supervisor PID itself
+        if skip_bwrap_bootstrap && bwrap_pid.as_deref() == Some(pid.as_str()) {
+            continue;
+        }
+
         let cwd = pid_cwds
             .get(pid)
             .map(PathBuf::as_path)

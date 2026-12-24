@@ -1,5 +1,6 @@
 mod contract;
 mod crypto;
+mod isolate;
 mod receipt;
 mod runner;
 mod snapshot;
@@ -10,6 +11,7 @@ use contract::{
     starter_contract_toml,
 };
 use crypto::{generate_keypair, load_signing_key, random_hex, short_hex};
+use isolate::wrap_with_bwrap;
 use receipt::{
     BuildReceiptInput, ReceiptEnvelope, build_receipt, diff_receipts, render_markdown_summary,
     verify_receipt,
@@ -81,6 +83,7 @@ SUBCOMMANDS:
           --out <path>          Output JSON receipt path (default: run.receipt.json)
           --summary-md <path>   Optional 1-page Markdown release receipt path
           --sign-key <path>     Ed25519 secret key to sign the receipt
+          --isolate             Run inside air-gapped Linux namespaces (bwrap: ro mounts, unshare-net, clearenv)
           --trace               Enable Linux strace kernel syscall audit
           --no-trace            Disable auto-tracing (contract syscall rules fail closed)
           --quiet               Do not echo child stdout/stderr to terminal
@@ -218,6 +221,7 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
     let mut out_path = PathBuf::from("run.receipt.json");
     let mut summary_md_path: Option<PathBuf> = None;
     let mut sign_key_path: Option<PathBuf> = None;
+    let mut force_isolate = false;
     let mut force_trace = false;
     let mut no_trace = false;
     let mut quiet = false;
@@ -255,6 +259,7 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
                     args.get(i).ok_or("--sign-key requires a path")?,
                 ));
             }
+            "--isolate" => force_isolate = true,
             "--trace" => force_trace = true,
             "--no-trace" => no_trace = true,
             "--quiet" => quiet = true,
@@ -291,66 +296,102 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
     let mut all_checks = evaluate_requires(&contract, &workspace);
     let requires_ok = all_checks.iter().all(|c| c.passed);
 
-    let (execution, syscall_audit, post_snapshot, tree_diff, artifacts, oracles) = if !requires_ok {
-        eprintln!("[receiptgate] Precondition (requires) failed; aborting before execution.");
-        let empty_exec = unexecuted_outcome(&cmd_argv);
-        let diff = diff_snapshots(&pre_snapshot, &pre_snapshot);
-        (empty_exec, None, pre_snapshot.clone(), diff, Vec::new(), Vec::new())
-    } else {
-        let use_trace = force_trace || (contract.needs_syscall_trace() && !no_trace);
-        let trace_ctx = if use_trace {
-            if !strace_available() {
-                if force_trace {
-                    return Err("--trace requested, but 'strace' is not installed".into());
-                }
-                None
-            } else {
-                Some(create_private_trace_dir()?)
-            }
+    let (execution, sandbox_info, syscall_audit, post_snapshot, tree_diff, artifacts, oracles) =
+        if !requires_ok {
+            eprintln!("[receiptgate] Precondition (requires) failed; aborting before execution.");
+            let empty_exec = unexecuted_outcome(&cmd_argv);
+            let diff = diff_snapshots(&pre_snapshot, &pre_snapshot);
+            (
+                empty_exec,
+                None,
+                None,
+                pre_snapshot.clone(),
+                diff,
+                Vec::new(),
+                Vec::new(),
+            )
         } else {
-            None
-        };
+            let use_isolate = force_isolate || contract.sandbox.isolate;
+            let (sandboxed_argv, sandbox_info) = if use_isolate {
+                let deny_net = contract.ensures.deny_network.unwrap_or(false);
+                let (wrapped, info) = wrap_with_bwrap(
+                    &cmd_argv,
+                    &workspace,
+                    &contract.sandbox,
+                    deny_net,
+                    sign_key_path.as_deref(),
+                )?;
+                (wrapped, Some(info))
+            } else {
+                (cmd_argv.clone(), None)
+            };
 
-        let exec_argv = match &trace_ctx {
-            Some((_, tf)) => wrap_with_strace(&cmd_argv, tf),
-            None => cmd_argv.clone(),
-        };
-
-        let run_res = run_measured(&exec_argv, &workspace, contract.budget.max_wall_ms, !quiet);
-        let mut outcome = match run_res {
-            Ok(o) => o,
-            Err(e) => {
-                if let Some((ref dir, _)) = trace_ctx {
-                    let _ = fs::remove_dir_all(dir);
+            let needs_trace_even_isolated = !contract.ensures.deny_exec.is_empty();
+            let auto_trace = if use_isolate {
+                needs_trace_even_isolated
+            } else {
+                contract.needs_syscall_trace()
+            };
+            let use_trace = force_trace || (auto_trace && !no_trace);
+            let trace_ctx = if use_trace {
+                if !strace_available() {
+                    if force_trace {
+                        return Err("--trace requested, but 'strace' is not installed".into());
+                    }
+                    None
+                } else {
+                    Some(create_private_trace_dir()?)
                 }
-                return Err(e);
-            }
+            } else {
+                None
+            };
+
+            let exec_argv = match &trace_ctx {
+                Some((_, tf)) => wrap_with_strace(&sandboxed_argv, tf),
+                None => sandboxed_argv,
+            };
+
+            let run_res = run_measured(&exec_argv, &workspace, contract.budget.max_wall_ms, !quiet);
+            let mut outcome = match run_res {
+                Ok(o) => o,
+                Err(e) => {
+                    if let Some((ref dir, _)) = trace_ctx {
+                        let _ = fs::remove_dir_all(dir);
+                    }
+                    return Err(e);
+                }
+            };
+            // Preserve the logical command argv in the receipt
+            outcome.argv = cmd_argv.clone();
+
+            let audit = match &trace_ctx {
+                Some((dir, tf)) => {
+                    let parsed = parse_strace_file(tf, &workspace, use_isolate);
+                    let _ = fs::remove_dir_all(dir);
+                    Some(parsed?)
+                }
+                None => None,
+            };
+
+            let post = snapshot_workspace(&workspace, &ignore_globs)?;
+            let diff = diff_snapshots(&pre_snapshot, &post);
+
+            all_checks.extend(evaluate_budget(&contract, &outcome));
+            let (ens_checks, artifacts) = evaluate_ensures(
+                &contract,
+                &workspace,
+                &outcome,
+                &diff,
+                audit.as_ref(),
+                sandbox_info.as_ref(),
+            )?;
+            all_checks.extend(ens_checks);
+
+            let (oracles, oracle_checks) = run_oracles(&contract, &workspace)?;
+            all_checks.extend(oracle_checks);
+
+            (outcome, sandbox_info, audit, post, diff, artifacts, oracles)
         };
-        // Preserve the logical command argv in the receipt
-        outcome.argv = cmd_argv.clone();
-
-        let audit = match &trace_ctx {
-            Some((dir, tf)) => {
-                let parsed = parse_strace_file(tf, &workspace);
-                let _ = fs::remove_dir_all(dir);
-                Some(parsed?)
-            }
-            None => None,
-        };
-
-        let post = snapshot_workspace(&workspace, &ignore_globs)?;
-        let diff = diff_snapshots(&pre_snapshot, &post);
-
-        all_checks.extend(evaluate_budget(&contract, &outcome));
-        let (ens_checks, artifacts) =
-            evaluate_ensures(&contract, &workspace, &outcome, &diff, audit.as_ref())?;
-        all_checks.extend(ens_checks);
-
-        let (oracles, oracle_checks) = run_oracles(&contract, &workspace)?;
-        all_checks.extend(oracle_checks);
-
-        (outcome, audit, post, diff, artifacts, oracles)
-    };
 
     let receipt = build_receipt(
         BuildReceiptInput {
@@ -361,6 +402,7 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
             post_snapshot,
             tree_diff,
             execution,
+            sandbox: sandbox_info,
             syscall_audit,
             artifacts,
             oracles,
@@ -512,6 +554,14 @@ fn print_terminal_summary(env: &ReceiptEnvelope, out_path: &Path) {
         p.tree_diff.total_changed_bytes,
         short_hex(&p.post_snapshot.merkle_root_sha256, 12)
     );
+    if let Some(ref sb) = p.sandbox {
+        println!(
+            "Sandbox  : {} (net_isolated={}, masked={})",
+            sb.backend,
+            sb.unshare_net,
+            sb.masked_paths.len()
+        );
+    }
     if let Some(ref audit) = p.syscall_audit {
         println!(
             "Syscalls : {} events | {} execs | {} net_calls | {} ext_writes",
@@ -677,6 +727,7 @@ mod tests {
                 post_snapshot: empty,
                 tree_diff: diff,
                 execution: unexecuted_outcome(&["true".into()]),
+                sandbox: None,
                 syscall_audit: None,
                 artifacts: Vec::new(),
                 oracles: Vec::new(),
