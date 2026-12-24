@@ -2,6 +2,7 @@ mod contract;
 mod crypto;
 mod elf;
 mod isolate;
+mod ptrace_tracer;
 mod receipt;
 mod runner;
 mod snapshot;
@@ -13,6 +14,7 @@ use contract::{
 };
 use crypto::{generate_keypair, load_signing_key, random_hex, short_hex};
 use isolate::wrap_with_bwrap;
+use ptrace_tracer::{native_ptrace_supported, run_ptrace_measured};
 use receipt::{
     BuildReceiptInput, ReceiptEnvelope, build_receipt, diff_receipts, render_markdown_summary,
     verify_receipt,
@@ -85,7 +87,8 @@ SUBCOMMANDS:
           --summary-md <path>   Optional 1-page Markdown release receipt path
           --sign-key <path>     Ed25519 secret key to sign the receipt
           --isolate             Run inside air-gapped Linux namespaces (bwrap: ro mounts, unshare-net, clearenv)
-          --trace               Enable Linux strace kernel syscall audit
+          --trace               Enable kernel syscall audit (default tracer: native ptrace on Linux x86_64)
+          --tracer <mode>       Syscall tracer backend: auto | ptrace | strace (default: auto)
           --no-trace            Disable auto-tracing (contract syscall rules fail closed)
           --quiet               Do not echo child stdout/stderr to terminal
 
@@ -225,6 +228,7 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
     let mut force_isolate = false;
     let mut force_trace = false;
     let mut no_trace = false;
+    let mut tracer_mode = "auto".to_string();
     let mut quiet = false;
     let mut cmd_argv: Vec<String> = Vec::new();
 
@@ -262,6 +266,16 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
             }
             "--isolate" => force_isolate = true,
             "--trace" => force_trace = true,
+            "--tracer" => {
+                i += 1;
+                tracer_mode = args.get(i).ok_or("--tracer requires auto|ptrace|strace")?.clone();
+                if !matches!(tracer_mode.as_str(), "auto" | "ptrace" | "strace") {
+                    return Err(format!(
+                        "invalid --tracer '{}'; expected auto, ptrace, or strace",
+                        tracer_mode
+                    ));
+                }
+            }
             "--no-trace" => no_trace = true,
             "--quiet" => quiet = true,
             flag => {
@@ -335,44 +349,69 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
                 contract.needs_syscall_trace()
             };
             let use_trace = force_trace || (auto_trace && !no_trace);
-            let trace_ctx = if use_trace {
-                if !strace_available() {
-                    if force_trace {
-                        return Err("--trace requested, but 'strace' is not installed".into());
+            let use_native_ptrace = use_trace
+                && match tracer_mode.as_str() {
+                    "ptrace" => {
+                        if !native_ptrace_supported() {
+                            return Err("native ptrace tracer is only supported on Linux x86_64".into());
+                        }
+                        true
                     }
-                    None
-                } else {
-                    Some(create_private_trace_dir()?)
-                }
+                    "strace" => false,
+                    _ => native_ptrace_supported(),
+                };
+
+            let (outcome, audit) = if use_native_ptrace {
+                let (o, a) = run_ptrace_measured(
+                    &sandboxed_argv,
+                    &cmd_argv,
+                    &workspace,
+                    contract.budget.max_wall_ms,
+                    !quiet,
+                    use_isolate,
+                )?;
+                (o, Some(a))
             } else {
-                None
-            };
-
-            let exec_argv = match &trace_ctx {
-                Some((_, tf)) => wrap_with_strace(&sandboxed_argv, tf),
-                None => sandboxed_argv,
-            };
-
-            let run_res = run_measured(&exec_argv, &workspace, contract.budget.max_wall_ms, !quiet);
-            let mut outcome = match run_res {
-                Ok(o) => o,
-                Err(e) => {
-                    if let Some((ref dir, _)) = trace_ctx {
-                        let _ = fs::remove_dir_all(dir);
+                let trace_ctx = if use_trace {
+                    if !strace_available() {
+                        if force_trace {
+                            return Err("--trace requested, but 'strace' is not installed".into());
+                        }
+                        None
+                    } else {
+                        Some(create_private_trace_dir()?)
                     }
-                    return Err(e);
-                }
-            };
-            // Preserve the logical command argv in the receipt
-            outcome.argv = cmd_argv.clone();
+                } else {
+                    None
+                };
 
-            let audit = match &trace_ctx {
-                Some((dir, tf)) => {
-                    let parsed = parse_strace_file(tf, &workspace, use_isolate);
-                    let _ = fs::remove_dir_all(dir);
-                    Some(parsed?)
-                }
-                None => None,
+                let exec_argv = match &trace_ctx {
+                    Some((_, tf)) => wrap_with_strace(&sandboxed_argv, tf),
+                    None => sandboxed_argv,
+                };
+
+                let run_res =
+                    run_measured(&exec_argv, &workspace, contract.budget.max_wall_ms, !quiet);
+                let mut outcome = match run_res {
+                    Ok(o) => o,
+                    Err(e) => {
+                        if let Some((ref dir, _)) = trace_ctx {
+                            let _ = fs::remove_dir_all(dir);
+                        }
+                        return Err(e);
+                    }
+                };
+                outcome.argv = cmd_argv.clone();
+
+                let audit = match &trace_ctx {
+                    Some((dir, tf)) => {
+                        let parsed = parse_strace_file(tf, &workspace, use_isolate);
+                        let _ = fs::remove_dir_all(dir);
+                        Some(parsed?)
+                    }
+                    None => None,
+                };
+                (outcome, audit)
             };
 
             let post = snapshot_workspace(&workspace, &ignore_globs)?;
@@ -874,5 +913,36 @@ required_files = ["../../etc/passwd"]
         let mut bad_off = buf.clone();
         bad_off[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(elf::inspect_elf64_bytes("overflow.elf", &bad_off).is_err());
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn test_native_ptrace_catches_dangling_symlink_escape() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("rg-pt-ut-{}", random_hex(6).unwrap()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let victim = base.join("victim.txt");
+        symlink(&victim, ws.join("escape_link")).unwrap();
+
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "echo pwn > escape_link".to_string(),
+        ];
+        let (outcome, audit) =
+            run_ptrace_measured(&argv, &argv, &ws, Some(5000), false, false).unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+        assert_eq!(audit.tracer, "linux-ptrace-x86_64");
+        assert!(
+            audit
+                .external_writes
+                .iter()
+                .any(|p| p.ends_with("victim.txt")),
+            "expected victim.txt in external_writes, got {:?}",
+            audit.external_writes
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

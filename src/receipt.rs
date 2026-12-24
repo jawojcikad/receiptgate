@@ -494,7 +494,7 @@ pub fn render_markdown_summary(env: &ReceiptEnvelope) -> String {
     }
 
     if let Some(ref audit) = p.syscall_audit {
-        md.push_str("## Kernel Syscall Audit (`strace`)\n\n");
+        md.push_str(&format!("## Kernel Syscall Audit (`{}`)\n\n", audit.tracer));
         md.push_str(&format!("- **Events observed:** {}\n", audit.total_events));
         md.push_str(&format!(
             "- **Unique `execve`/`execveat` binaries:** {}\n",

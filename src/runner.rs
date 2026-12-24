@@ -179,7 +179,7 @@ pub fn run_measured(
     })
 }
 
-fn drain_stream<R: Read>(mut reader: R, echo: bool, is_stderr: bool) -> StreamDigest {
+pub(crate) fn drain_stream<R: Read>(mut reader: R, echo: bool, is_stderr: bool) -> StreamDigest {
     let mut hasher = Sha256::new();
     let mut total_bytes: u64 = 0;
     let mut tail = Vec::<u8>::new();
@@ -222,7 +222,7 @@ fn drain_stream<R: Read>(mut reader: R, echo: bool, is_stderr: bool) -> StreamDi
     }
 }
 
-fn empty_stream_digest() -> StreamDigest {
+pub(crate) fn empty_stream_digest() -> StreamDigest {
     StreamDigest {
         bytes: 0,
         sha256: hex::encode(Sha256::digest(b"")),
@@ -230,13 +230,13 @@ fn empty_stream_digest() -> StreamDigest {
     }
 }
 
-fn timeval_to_ms(tv: libc::timeval) -> u64 {
+pub(crate) fn timeval_to_ms(tv: libc::timeval) -> u64 {
     let secs = tv.tv_sec.max(0) as u64;
     let usecs = tv.tv_usec.max(0) as u64;
     secs.saturating_mul(1000).saturating_add(usecs / 1000)
 }
 
-fn decode_wait_status(status: libc::c_int) -> (Option<i32>, Option<i32>) {
+pub(crate) fn decode_wait_status(status: libc::c_int) -> (Option<i32>, Option<i32>) {
     if libc::WIFEXITED(status) {
         (Some(libc::WEXITSTATUS(status)), None)
     } else if libc::WIFSIGNALED(status) {
