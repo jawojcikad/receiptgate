@@ -1,0 +1,43 @@
+#!/bin/sh
+# ReceiptGate 1-line verified installer (Linux x86_64)
+# Usage: curl -fsSL https://raw.githubusercontent.com/jawojcikad/receiptgate/main/install.sh | sh
+set -eu
+
+REPO="jawojcikad/receiptgate"
+VERSION="${RECEIPTGATE_VERSION:-latest}"
+INSTALL_DIR="${RECEIPTGATE_INSTALL_DIR:-$HOME/.local/bin}"
+
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+if [ "$OS" != "Linux" ] || [ "$ARCH" != "x86_64" ]; then
+    echo "error: prebuilt binaries currently support Linux x86_64 (detected ${OS}/${ARCH})." >&2
+    echo "Build from source with: cargo install --git https://github.com/${REPO}" >&2
+    exit 1
+fi
+
+if [ "$VERSION" = "latest" ]; then
+    BASE_URL="https://github.com/${REPO}/releases/latest/download"
+else
+    BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+fi
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+
+echo "Downloading receiptgate (${VERSION}) for linux-x86_64..."
+curl -fsSL "${BASE_URL}/receiptgate-linux-x86_64" -o "${TMP_DIR}/receiptgate-linux-x86_64"
+curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+
+echo "Verifying SHA-256 checksum..."
+(cd "$TMP_DIR" && grep "receiptgate-linux-x86_64" SHA256SUMS.txt | sha256sum -c -)
+
+mkdir -p "$INSTALL_DIR"
+install -m 0755 "${TMP_DIR}/receiptgate-linux-x86_64" "${INSTALL_DIR}/receiptgate"
+
+echo ""
+echo "Installed: ${INSTALL_DIR}/receiptgate"
+"${INSTALL_DIR}/receiptgate" --version
+case ":${PATH}:" in
+    *":${INSTALL_DIR}:"*) ;;
+    *) echo "Add to PATH: export PATH=\"${INSTALL_DIR}:\$PATH\"" ;;
+esac

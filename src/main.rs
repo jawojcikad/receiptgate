@@ -9,15 +9,15 @@ mod snapshot;
 mod trace;
 
 use contract::{
-    Contract, evaluate_budget, evaluate_ensures, evaluate_requires, run_oracles,
-    starter_contract_toml,
+    Contract, evaluate_budget, evaluate_ensures, evaluate_requires, preset_contract_toml,
+    run_oracles,
 };
 use crypto::{generate_keypair, load_signing_key, random_hex, short_hex};
 use isolate::wrap_with_bwrap;
 use ptrace_tracer::{native_ptrace_supported, run_ptrace_measured};
 use receipt::{
     BuildReceiptInput, ReceiptEnvelope, build_receipt, diff_receipts, render_markdown_summary,
-    verify_receipt,
+    render_pr_comment, verify_receipt,
 };
 use runner::{ExecOutcome, ResourceUsage, StreamDigest, run_measured};
 use snapshot::{diff_snapshots, snapshot_workspace};
@@ -71,21 +71,23 @@ USAGE:
     receiptgate <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
-    init [--out receiptgate.toml] [--force]
-        Write a starter TOML execution contract (requires / budget / ensures / oracle).
+    init [--out receiptgate.toml] [--preset default|agent-safe|rust-release|strict-offline] [--force]
+        Write a starter or preset TOML execution contract (requires / sandbox / budget / ensures / oracle).
 
     keygen [--out-dir .receiptgate/keys] [--name signing] [--force]
         Generate an offline Ed25519 signing/verifying keypair (secret created atomically 0600).
 
     run [OPTIONS] -- <COMMAND...>
-        Execute <COMMAND> under a contract, measure kernel wait4/rusage,
+        Execute <COMMAND> under a contract (or zero-config --preset), measure kernel wait4/rusage,
         hash pre/post workspace Merkle trees, run external & differential oracles,
-        and emit a tamper-evident JSON receipt (and optional Markdown summary).
+        and emit a tamper-evident JSON receipt (and optional Markdown / PR Proof Block).
         Options:
           --contract <path>     Contract TOML path (default: receiptgate.toml)
+          --preset <name>       Built-in zero-config preset: agent-safe | rust-release | strict-offline
           --workspace <dir>     Workspace directory (default: current dir)
           --out <path>          Output JSON receipt path (default: run.receipt.json)
           --summary-md <path>   Optional 1-page Markdown release receipt path
+          --pr-comment <path>   Optional compact collapsible GitHub PR Proof Block Markdown path
           --sign-key <path>     Ed25519 secret key to sign the receipt
           --isolate             Run inside air-gapped Linux namespaces (bwrap: ro mounts, unshare-net, clearenv)
           --trace               Enable kernel syscall audit (default tracer: native ptrace on Linux x86_64)
@@ -125,6 +127,7 @@ EXIT CODES:
 
 fn cmd_init(args: &[String]) -> Result<u8, String> {
     let mut out = PathBuf::from("receiptgate.toml");
+    let mut preset = "default".to_string();
     let mut force = false;
     let mut i = 0;
     while i < args.len() {
@@ -132,6 +135,10 @@ fn cmd_init(args: &[String]) -> Result<u8, String> {
             "--out" => {
                 i += 1;
                 out = PathBuf::from(args.get(i).ok_or("--out requires a path")?);
+            }
+            "--preset" => {
+                i += 1;
+                preset = args.get(i).ok_or("--preset requires a name")?.clone();
             }
             "--force" => force = true,
             flag => return Err(format!("unknown flag for init: {}", flag)),
@@ -146,9 +153,10 @@ fn cmd_init(args: &[String]) -> Result<u8, String> {
         ));
     }
 
-    fs::write(&out, starter_contract_toml())
+    let content = preset_contract_toml(&preset)?;
+    fs::write(&out, content)
         .map_err(|e| format!("failed to write {}: {}", out.display(), e))?;
-    println!("Wrote starter contract to {}", out.display());
+    println!("Wrote '{}' contract to {}", preset, out.display());
     Ok(0)
 }
 
@@ -235,9 +243,11 @@ fn create_private_trace_dir() -> Result<(PathBuf, PathBuf), String> {
 fn cmd_run(args: &[String]) -> Result<u8, String> {
     let mut contract_path = PathBuf::from("receiptgate.toml");
     let mut explicit_contract = false;
+    let mut preset_name: Option<String> = None;
     let mut workspace = env::current_dir().map_err(|e| format!("cwd error: {}", e))?;
     let mut out_path = PathBuf::from("run.receipt.json");
     let mut summary_md_path: Option<PathBuf> = None;
+    let mut pr_comment_path: Option<PathBuf> = None;
     let mut sign_key_path: Option<PathBuf> = None;
     let mut force_isolate = false;
     let mut force_trace = false;
@@ -258,6 +268,10 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
                 contract_path = PathBuf::from(args.get(i).ok_or("--contract requires a path")?);
                 explicit_contract = true;
             }
+            "--preset" => {
+                i += 1;
+                preset_name = Some(args.get(i).ok_or("--preset requires a name")?.clone());
+            }
             "--workspace" => {
                 i += 1;
                 workspace = PathBuf::from(args.get(i).ok_or("--workspace requires a dir")?);
@@ -270,6 +284,12 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
                 i += 1;
                 summary_md_path = Some(PathBuf::from(
                     args.get(i).ok_or("--summary-md requires a path")?,
+                ));
+            }
+            "--pr-comment" => {
+                i += 1;
+                pr_comment_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--pr-comment requires a path")?,
                 ));
             }
             "--sign-key" => {
@@ -306,15 +326,23 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
         return Err("missing command after '--'. Example: receiptgate run -- cargo test".into());
     }
 
+    if explicit_contract && preset_name.is_some() {
+        return Err("cannot specify both --contract and --preset".into());
+    }
+
     let workspace = fs::canonicalize(&workspace)
         .map_err(|e| format!("invalid workspace {}: {}", workspace.display(), e))?;
-    if !explicit_contract && !contract_path.exists() {
-        let ws_contract = workspace.join("receiptgate.toml");
-        if ws_contract.exists() {
-            contract_path = ws_contract;
+    let (contract, contract_raw) = if let Some(ref preset) = preset_name {
+        Contract::load_preset(preset)?
+    } else {
+        if !explicit_contract && !contract_path.exists() {
+            let ws_contract = workspace.join("receiptgate.toml");
+            if ws_contract.exists() {
+                contract_path = ws_contract;
+            }
         }
-    }
-    let (contract, contract_raw) = Contract::load(&contract_path)?;
+        Contract::load(&contract_path)?
+    };
     let signing_key = match &sign_key_path {
         Some(p) => Some(load_signing_key(p)?),
         None => None,
@@ -487,9 +515,25 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
         .map_err(|e| format!("failed to write {}: {}", out_path.display(), e))?;
 
     if let Some(md_path) = summary_md_path {
+        if let Some(parent) = md_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
         let md = render_markdown_summary(&receipt);
         fs::write(&md_path, md)
             .map_err(|e| format!("failed to write {}: {}", md_path.display(), e))?;
+    }
+
+    if let Some(pr_path) = pr_comment_path {
+        if let Some(parent) = pr_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        let pr_md = render_pr_comment(&receipt);
+        fs::write(&pr_path, pr_md)
+            .map_err(|e| format!("failed to write {}: {}", pr_path.display(), e))?;
     }
 
     print_terminal_summary(&receipt, &out_path);
@@ -1217,5 +1261,55 @@ required_files = ["../../etc/passwd"]
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_all_builtin_presets_parse_and_validate() {
+        for name in ["default", "agent-safe", "rust-release", "strict-offline"] {
+            let (c, raw) = Contract::load_preset(name).unwrap();
+            assert!(!c.name.is_empty());
+            assert!(!raw.is_empty());
+        }
+        assert!(Contract::load_preset("nonexistent").is_err());
+    }
+
+    #[test]
+    fn test_pr_comment_renders_clean_table_and_footer() {
+        let empty = snapshot::TreeSnapshot {
+            file_count: 0,
+            total_bytes: 0,
+            merkle_root_sha256: "a".repeat(64),
+            files: BTreeMap::new(),
+        };
+        let diff = diff_snapshots(&empty, &empty);
+        let (contract, raw) = Contract::load_preset("agent-safe").unwrap();
+        let env = build_receipt(
+            BuildReceiptInput {
+                workspace_root: "/tmp".into(),
+                contract,
+                contract_raw: raw,
+                pre_snapshot: empty.clone(),
+                post_snapshot: empty,
+                tree_diff: diff,
+                execution: unexecuted_outcome(&["true".into()]),
+                sandbox: None,
+                syscall_audit: None,
+                artifacts: Vec::new(),
+                elf_reports: Vec::new(),
+                oracles: Vec::new(),
+                checks: vec![contract::CheckResult {
+                    phase: "ensures".into(),
+                    rule: "ensures.ok".into(),
+                    passed: true,
+                    detail: "line1\nline2|pipe".into(),
+                }],
+            },
+            None,
+        )
+        .unwrap();
+        let pr = render_pr_comment(&env);
+        assert!(pr.contains("<!-- receiptgate-pr-proof -->"));
+        assert!(pr.contains("Verified by <a href=\"https://github.com/jawojcikad/receiptgate\">"));
+        assert!(pr.contains("line1 line2\\|pipe"));
     }
 }

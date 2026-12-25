@@ -173,6 +173,14 @@ impl Contract {
         Ok((parsed, raw))
     }
 
+    pub fn load_preset(preset_name: &str) -> Result<(Self, String), String> {
+        let raw = preset_contract_toml(preset_name)?.to_string();
+        let parsed: Contract = toml::from_str(&raw)
+            .map_err(|e| format!("failed to parse built-in preset '{}': {}", preset_name, e))?;
+        parsed.validate()?;
+        Ok((parsed, raw))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty() {
             return Err("contract 'name' cannot be empty".to_string());
@@ -180,6 +188,7 @@ impl Contract {
         build_globset(&self.effective_ignore_globs())?;
         build_globset(&self.ensures.allow_write_globs)?;
         build_globset(&self.ensures.deny_write_globs)?;
+        build_globset(&self.sandbox.mask_files)?;
 
         let dummy = Path::new("/");
         for rel in &self.requires.required_files {
@@ -922,6 +931,85 @@ pub fn run_oracles(
 
     Ok((results, checks))
 }
+
+pub fn preset_contract_toml(name: &str) -> Result<&'static str, String> {
+    match name {
+        "default" => Ok(starter_contract_toml()),
+        "agent-safe" => Ok(AGENT_SAFE_PRESET_TOML),
+        "rust-release" => Ok(RUST_RELEASE_PRESET_TOML),
+        "strict-offline" => Ok(STRICT_OFFLINE_PRESET_TOML),
+        other => Err(format!(
+            "unknown preset '{}'; available presets: agent-safe, rust-release, strict-offline, default",
+            other
+        )),
+    }
+}
+
+const AGENT_SAFE_PRESET_TOML: &str = r#"# ReceiptGate Preset: agent-safe
+# Zero-config containment for autonomous coding agents.
+name = "preset-agent-safe"
+version = "0.2"
+use_default_ignores = true
+
+[sandbox]
+isolate = false
+allow_network = false
+mask_files = [".env", ".env.*", "*.pem", "*.key"]
+
+[budget]
+max_wall_ms = 300000      # 5 minutes
+max_peak_rss_kb = 1048576 # 1 GiB
+
+[ensures]
+allow_exit_codes = [0]
+deny_write_globs = [".github/**", ".env", ".env.*", "receiptgate.toml"]
+deny_network = true
+deny_exec = ["curl", "wget", "nc", "ncat", "ssh", "scp"]
+deny_external_writes = true
+"#;
+
+const RUST_RELEASE_PRESET_TOML: &str = r#"# ReceiptGate Preset: rust-release
+# Release verification for close-to-the-metal Rust builds.
+name = "preset-rust-release"
+version = "0.2"
+use_default_ignores = true
+
+[requires]
+required_files = ["Cargo.toml"]
+
+[budget]
+max_wall_ms = 300000      # 5 minutes
+max_peak_rss_kb = 2097152 # 2 GiB
+
+[ensures]
+allow_exit_codes = [0]
+deny_write_globs = [".github/**", "receiptgate.toml"]
+deny_network = true
+deny_exec = ["curl", "wget", "nc"]
+"#;
+
+const STRICT_OFFLINE_PRESET_TOML: &str = r#"# ReceiptGate Preset: strict-offline
+# Air-gapped Linux namespace isolation + tight memory/CPU ceilings.
+name = "preset-strict-offline"
+version = "0.2"
+use_default_ignores = true
+
+[sandbox]
+isolate = true
+allow_network = false
+mask_files = [".env", ".env.*", "*.pem", "*.key"]
+
+[budget]
+max_wall_ms = 60000      # 60 seconds
+max_peak_rss_kb = 262144 # 256 MiB
+
+[ensures]
+allow_exit_codes = [0]
+deny_write_globs = [".github/**", ".env", ".env.*", "receiptgate.toml"]
+deny_network = true
+deny_exec = ["curl", "wget", "nc", "ncat", "ssh", "scp"]
+deny_external_writes = true
+"#;
 
 pub fn starter_contract_toml() -> &'static str {
     r#"# ReceiptGate Execution Contract (requires / budget / ensures / oracle)

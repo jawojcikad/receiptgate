@@ -1,0 +1,90 @@
+name: Release Binary & Self-Attested Receipt
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Lint & test
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Build stripped LTO release binary
+        run: cargo build --release
+
+      - name: Self-attest release binary & generate checksums
+        run: |
+          set -euo pipefail
+          DIST="/tmp/rg-dist"
+          KEYS="/tmp/rel-keys"
+          mkdir -p "$DIST" "$KEYS"
+          cp target/release/receiptgate "${DIST}/receiptgate-linux-x86_64"
+          chmod 0755 "${DIST}/receiptgate-linux-x86_64"
+          (cd "$DIST" && sha256sum receiptgate-linux-x86_64 > SHA256SUMS.txt)
+
+          ./target/release/receiptgate keygen --out-dir "$KEYS" --name release --force
+          ./target/release/receiptgate run \
+            --contract receiptgate.toml \
+            --sign-key "${KEYS}/release.priv" \
+            --trace \
+            --out "${DIST}/release.receipt.json" \
+            --summary-md "${DIST}/release.receipt.md" \
+            -- ./target/release/receiptgate --version
+
+          ./target/release/receiptgate verify "${DIST}/release.receipt.json" \
+            --pubkey "${KEYS}/release.pub" \
+            --contract receiptgate.toml \
+            --check-workspace .
+
+          cp "${KEYS}/release.pub" "${DIST}/release.pub"
+          ls -lh "$DIST"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          DIST="/tmp/rg-dist"
+          NOTES="/tmp/release-notes.md"
+          {
+            echo "## ReceiptGate ${TAG}"
+            echo ""
+            echo "### 1-Line Verified Install (Linux x86_64)"
+            echo '```sh'
+            echo "curl -fsSL https://raw.githubusercontent.com/jawojcikad/receiptgate/main/install.sh | sh"
+            echo '```'
+            echo ""
+            echo "### SHA-256 Checksum"
+            echo '```text'
+            cat "${DIST}/SHA256SUMS.txt"
+            echo '```'
+            echo ""
+            echo "### Self-Attested Build Receipt"
+            echo ""
+            cat "${DIST}/release.receipt.md"
+          } > "$NOTES"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${DIST}"/* --clobber
+            gh release edit "$TAG" --notes-file "$NOTES"
+          else
+            gh release create "$TAG" "${DIST}"/* --title "ReceiptGate ${TAG}" --notes-file "$NOTES"
+          fi

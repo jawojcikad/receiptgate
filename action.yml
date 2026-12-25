@@ -1,0 +1,138 @@
+name: "ReceiptGate Proof Gate"
+description: "Run any command or coding agent under kernel-measured execution contracts and emit a signed, offline-verifiable PR Proof Block."
+branding:
+  icon: "shield"
+  color: "gray-dark"
+
+inputs:
+  command:
+    description: "Shell command to execute under ReceiptGate (e.g. 'cargo test')"
+    required: true
+  contract:
+    description: "Path to receiptgate.toml contract (mutually exclusive with preset)"
+    required: false
+    default: ""
+  preset:
+    description: "Built-in zero-config preset (agent-safe | rust-release | strict-offline) used when contract is omitted"
+    required: false
+    default: "agent-safe"
+  isolate:
+    description: "Run inside Linux bwrap namespace sandbox (requires bwrap)"
+    required: false
+    default: "false"
+  trace:
+    description: "Enable native Linux x86_64 ptrace kernel syscall audit"
+    required: false
+    default: "true"
+  version:
+    description: "ReceiptGate release tag to download (e.g. v0.2.1 or latest)"
+    required: false
+    default: "latest"
+  receipt-out:
+    description: "Output path for the signed JSON receipt"
+    required: false
+    default: "receiptgate.receipt.json"
+  post-pr-comment:
+    description: "Post or update a compact Proof Block comment on pull requests (requires pull-requests: write)"
+    required: false
+    default: "false"
+
+outputs:
+  receipt-path:
+    description: "Path to generated JSON receipt"
+    value: ${{ inputs.receipt-out }}
+  verdict:
+    description: "Gate verdict (PASS or FAIL)"
+    value: ${{ steps.run_gate.outputs.verdict }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install verified ReceiptGate binary
+      shell: bash
+      env:
+        RG_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        BIN_DIR="${RUNNER_TEMP}/receiptgate-bin"
+        mkdir -p "$BIN_DIR"
+        if [ "$RG_VERSION" = "latest" ]; then
+          BASE_URL="https://github.com/jawojcikad/receiptgate/releases/latest/download"
+        else
+          BASE_URL="https://github.com/jawojcikad/receiptgate/releases/download/${RG_VERSION}"
+        fi
+        curl -fsSL "${BASE_URL}/receiptgate-linux-x86_64" -o "${BIN_DIR}/receiptgate-linux-x86_64"
+        curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${BIN_DIR}/SHA256SUMS.txt"
+        (cd "$BIN_DIR" && grep "receiptgate-linux-x86_64" SHA256SUMS.txt | sha256sum -c -)
+        mv "${BIN_DIR}/receiptgate-linux-x86_64" "${BIN_DIR}/receiptgate"
+        chmod 0755 "${BIN_DIR}/receiptgate"
+        echo "$BIN_DIR" >> "$GITHUB_PATH"
+
+    - name: Run ReceiptGate contract & emit signed Proof Block
+      id: run_gate
+      shell: bash
+      env:
+        RG_COMMAND: ${{ inputs.command }}
+        RG_CONTRACT: ${{ inputs.contract }}
+        RG_PRESET: ${{ inputs.preset }}
+        RG_ISOLATE: ${{ inputs.isolate }}
+        RG_TRACE: ${{ inputs.trace }}
+        RG_OUT: ${{ inputs.receipt-out }}
+      run: |
+        set -euo pipefail
+        KEY_DIR="${RUNNER_TEMP}/receiptgate-keys"
+        PR_MD="${RUNNER_TEMP}/receiptgate-pr.md"
+        receiptgate keygen --out-dir "$KEY_DIR" --name action --force
+
+        ARGS=(run --sign-key "${KEY_DIR}/action.priv" --out "$RG_OUT" --pr-comment "$PR_MD")
+        if [ -n "$RG_CONTRACT" ]; then
+          ARGS+=(--contract "$RG_CONTRACT")
+        else
+          ARGS+=(--preset "$RG_PRESET")
+        fi
+        if [ "$RG_ISOLATE" = "true" ]; then
+          ARGS+=(--isolate)
+        fi
+        if [ "$RG_TRACE" = "true" ]; then
+          ARGS+=(--trace)
+        else
+          ARGS+=(--no-trace)
+        fi
+
+        set +e
+        receiptgate "${ARGS[@]}" -- sh -c "$RG_COMMAND"
+        RC=$?
+        set -e
+
+        if [ "$RC" -eq 0 ]; then
+          echo "verdict=PASS" >> "$GITHUB_OUTPUT"
+        else
+          echo "verdict=FAIL" >> "$GITHUB_OUTPUT"
+        fi
+
+        if [ -f "$PR_MD" ]; then
+          cat "$PR_MD" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        exit "$RC"
+
+    - name: Post or update PR Proof Block comment
+      if: always() && inputs.post-pr-comment == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPO: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+        PR_MD="${RUNNER_TEMP}/receiptgate-pr.md"
+        if [ ! -f "$PR_MD" ]; then
+          exit 0
+        fi
+        EXISTING_ID=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+          --jq '.[] | select(.body | contains("<!-- receiptgate-pr-proof -->")) | .id' | head -n 1 || true)
+        if [ -n "$EXISTING_ID" ]; then
+          gh api -X PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" -F "body=@${PR_MD}" >/dev/null
+        else
+          gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" -F "body=@${PR_MD}" >/dev/null
+        fi

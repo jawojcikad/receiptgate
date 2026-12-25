@@ -13,6 +13,8 @@ pub struct SandboxSpec {
     pub ro_binds: Vec<String>,
     #[serde(default)]
     pub allow_env: Vec<String>,
+    #[serde(default)]
+    pub mask_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +163,23 @@ pub fn wrap_with_bwrap(
         masked_paths.push(sk_str);
     }
 
+    // Mask workspace secret files (e.g. `.env`, `backend/.env`, `*.pem`, `*.key`) matched by `sandbox.mask_files`
+    if !spec.mask_files.is_empty()
+        && let Ok(mask_set) = crate::snapshot::build_globset(&spec.mask_files)
+    {
+        let mut candidates = Vec::new();
+        collect_mask_candidates(workspace, workspace, &mask_set, &mut candidates, 64);
+        for target in candidates {
+            let t_str = target.to_string_lossy().into_owned();
+            if !masked_paths.contains(&t_str) {
+                cmd.push("--ro-bind".to_string());
+                cmd.push("/dev/null".to_string());
+                cmd.push(t_str.clone());
+                masked_paths.push(t_str);
+            }
+        }
+    }
+
     // Scrub environment variables to avoid leaking host API keys / GH_TOKEN / AWS keys into the agent
     cmd.push("--clearenv".to_string());
     let env_list = if spec.allow_env.is_empty() {
@@ -200,4 +219,50 @@ pub fn wrap_with_bwrap(
     };
 
     Ok((cmd, info))
+}
+
+fn collect_mask_candidates(
+    root: &Path,
+    dir: &Path,
+    mask_set: &globset::GlobSet,
+    out: &mut Vec<PathBuf>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        if out.len() >= limit {
+            return;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if matches!(
+            name.as_str(),
+            ".git" | "target" | "node_modules" | ".receiptgate"
+        ) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_mask_candidates(root, &path, mask_set, out, limit);
+        } else if meta.is_file() || meta.file_type().is_symlink() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if mask_set.is_match(&rel) || mask_set.is_match(&name) {
+                out.push(path);
+            }
+        }
+    }
 }

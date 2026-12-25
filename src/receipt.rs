@@ -557,11 +557,103 @@ pub fn render_markdown_summary(env: &ReceiptEnvelope) -> String {
             c.phase,
             c.rule,
             if c.passed { "PASS" } else { "FAIL" },
-            c.detail.replace('|', "\\|")
+            c.detail.replace('|', "\\|").replace('\n', " ")
         ));
     }
 
     md
+}
+
+/// Renders a compact, copy-pasteable PR Proof Block with collapsible gate details.
+pub fn render_pr_comment(env: &ReceiptEnvelope) -> String {
+    let p = &env.payload;
+    let ru = &p.execution.rusage;
+    let passed = p.checks.iter().filter(|c| c.passed).count();
+    let total = p.checks.len();
+    let badge = if p.verdict == "PASS" { "PASS" } else { "FAIL" };
+
+    let mut out = String::new();
+    out.push_str("<!-- receiptgate-pr-proof -->\n");
+    out.push_str(&format!(
+        "### ReceiptGate Proof: **{}** (`{}/{}` gates)\n\n",
+        badge, passed, total
+    ));
+    out.push_str("| Boundary | Measurement |\n| :--- | :--- |\n");
+    out.push_str(&format!(
+        "| **Contract** | `{}` (`sha256:{}`) |\n",
+        p.contract_name,
+        short_hex(&p.chain.contract_sha256, 12)
+    ));
+    out.push_str(&format!(
+        "| **Kernel Rusage** | `{}` ms wall · `{}` KiB ({:.2} MiB) peak RSS · `{}/{}` ms CPU |\n",
+        ru.wall_ms,
+        ru.peak_rss_kb,
+        ru.peak_rss_kb as f64 / 1024.0,
+        ru.user_ms,
+        ru.sys_ms
+    ));
+    out.push_str(&format!(
+        "| **Workspace Diff** | `+{} ~{} -{} ({} B)` · post Merkle `{}` |\n",
+        p.tree_diff.added.len(),
+        p.tree_diff.modified.len(),
+        p.tree_diff.deleted.len(),
+        p.tree_diff.total_changed_bytes,
+        short_hex(&p.post_snapshot.merkle_root_sha256, 12)
+    ));
+    if let Some(ref sb) = p.sandbox {
+        out.push_str(&format!(
+            "| **Namespace Sandbox** | `{}` (`net_isolated={}`, `masked={}`) |\n",
+            sb.backend,
+            sb.unshare_net,
+            sb.masked_paths.len()
+        ));
+    }
+    if let Some(ref audit) = p.syscall_audit {
+        out.push_str(&format!(
+            "| **Kernel Syscalls** | `{}` (`{} execs · {} net · {} ext_writes`) |\n",
+            audit.tracer,
+            audit.execs.len(),
+            audit.network_connects.len(),
+            audit.external_writes.len()
+        ));
+    }
+    for e in &p.elf_reports {
+        out.push_str(&format!(
+            "| **ELF64 Binary** | `{}` (`{}`, stripped=`{}`, W^X=`{}`, `{}` B, needed=`{:?}`) |\n",
+            e.path,
+            e.arch,
+            e.is_stripped,
+            !e.has_rwx_segment && !e.has_exec_stack,
+            e.file_bytes,
+            e.needed_libs
+        ));
+    }
+    match &env.attestation {
+        Some(att) => out.push_str(&format!(
+            "| **Attestation** | `ed25519` · receipt `{}` · pubkey `{}` |\n",
+            short_hex(&env.receipt_sha256, 16),
+            short_hex(&att.public_key_hex, 16)
+        )),
+        None => out.push_str(&format!(
+            "| **Attestation** | unsigned · receipt `{}` |\n",
+            short_hex(&env.receipt_sha256, 16)
+        )),
+    }
+
+    out.push_str("\n<details>\n<summary>Gate checks (click to expand)</summary>\n\n");
+    out.push_str("| Phase | Rule | Status | Detail |\n| :--- | :--- | :--- | :--- |\n");
+    for c in &p.checks {
+        out.push_str(&format!(
+            "| `{}` | `{}` | **{}** | {} |\n",
+            c.phase,
+            c.rule,
+            if c.passed { "PASS" } else { "FAIL" },
+            c.detail.replace('|', "\\|").replace('\n', " ")
+        ));
+    }
+    out.push_str("\n</details>\n\n");
+    out.push_str("<sub>Verified by <a href=\"https://github.com/jawojcikad/receiptgate\">ReceiptGate</a> — close-to-the-metal execution contracts & signed replay receipts.</sub>\n");
+    out
 }
 
 pub fn diff_receipts(a: &ReceiptEnvelope, b: &ReceiptEnvelope) -> String {
