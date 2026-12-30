@@ -92,7 +92,7 @@ pub fn build_receipt(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let verdict = if input.checks.iter().all(|c| c.passed) {
+    let verdict = if !input.checks.is_empty() && input.checks.iter().all(|c| c.passed) {
         "PASS".to_string()
     } else {
         "FAIL".to_string()
@@ -160,6 +160,7 @@ pub fn verify_receipt(
     envelope: &ReceiptEnvelope,
     pubkey_path: Option<&Path>,
     contract_path: Option<&Path>,
+    expected_contract_sha256: Option<(&str, &str)>, // (label, sha256)
     check_workspace: Option<&Path>,
     allow_fail_verdict: bool,
 ) -> Result<Vec<String>, Vec<String>> {
@@ -247,8 +248,8 @@ pub fn verify_receipt(
         notes.push("all 7 hash-chain links recomputed and intact".into());
     }
 
-    // 3. Verify verdict matches checks AND enforce PASS unless --allow-fail
-    let expected_verdict = if p.checks.iter().all(|c| c.passed) {
+    // 3. Verify verdict matches checks (empty checks MUST NEVER pass!) AND enforce PASS unless --allow-fail
+    let expected_verdict = if !p.checks.is_empty() && p.checks.iter().all(|c| c.passed) {
         "PASS"
     } else {
         "FAIL"
@@ -328,7 +329,7 @@ pub fn verify_receipt(
         }
     }
 
-    // 4b. Optional contract pinning check (--contract)
+    // 4b. Optional contract pinning check (--contract or --preset)
     if let Some(cpath) = contract_path {
         match sha256_file(cpath) {
             Ok(actual) => {
@@ -352,6 +353,22 @@ pub fn verify_receipt(
                 cpath.display(),
                 e
             )),
+        }
+    }
+    if let Some((label, expected_sha)) = expected_contract_sha256 {
+        if expected_sha != p.chain.contract_sha256 {
+            errors.push(format!(
+                "preset '{}' contract mismatch: receipt ran under sha256:{}, expected sha256:{}",
+                label,
+                short_hex(&p.chain.contract_sha256, 16),
+                short_hex(expected_sha, 16)
+            ));
+        } else {
+            notes.push(format!(
+                "preset '{}' contract sha256 pinned ({})",
+                label,
+                short_hex(expected_sha, 16)
+            ));
         }
     }
 
@@ -671,7 +688,7 @@ pub fn diff_receipts(a: &ReceiptEnvelope, b: &ReceiptEnvelope) -> String {
     };
 
     let integrity_tag = |env: &ReceiptEnvelope| -> &'static str {
-        match verify_receipt(env, None, None, None, true) {
+        match verify_receipt(env, None, None, None, None, true) {
             Ok(_) => "INTACT",
             Err(_) => "TAMPERED!",
         }

@@ -26,6 +26,7 @@ const MAX_DYN_ENTRIES: usize = 65536;
 const MAX_ELF_FILE_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB safety cap
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ElfCheckSpec {
     pub path: String,
     #[serde(default)]
@@ -148,14 +149,11 @@ pub fn inspect_elf64_bytes(display_path: &str, data: &[u8]) -> Result<ElfReport,
     let e_phentsize = end.u16(data, 54).ok_or("truncated e_phentsize")? as usize;
     let e_phnum = end.u16(data, 56).ok_or("truncated e_phnum")? as usize;
     let e_shentsize = end.u16(data, 58).ok_or("truncated e_shentsize")? as usize;
-    let e_shnum = end.u16(data, 60).ok_or("truncated e_shnum")? as usize;
-    let e_shstrndx = end.u16(data, 62).ok_or("truncated e_shstrndx")? as usize;
+    let raw_shnum = end.u16(data, 60).ok_or("truncated e_shnum")? as usize;
+    let raw_shstrndx = end.u16(data, 62).ok_or("truncated e_shstrndx")? as usize;
 
     if e_phnum > MAX_PHDRS {
         return Err(format!("excessive program header count {}", e_phnum));
-    }
-    if e_shnum > MAX_SHDRS {
-        return Err(format!("excessive section header count {}", e_shnum));
     }
 
     let arch = match e_machine {
@@ -220,19 +218,26 @@ pub fn inspect_elf64_bytes(display_path: &str, data: &[u8]) -> Result<ElfReport,
                     });
                 }
                 PT_INTERP => {
-                    if let (Ok(o), Ok(sz)) = (usize::try_from(p_offset), usize::try_from(p_filesz))
-                        && let Some(slice) = o.checked_add(sz).and_then(|end_i| data.get(o..end_i))
-                    {
-                        let s = read_cstr(slice, 0);
-                        if !s.is_empty() {
-                            interpreter = Some(s);
-                        }
+                    let o = usize::try_from(p_offset).map_err(|_| "PT_INTERP offset overflow")?;
+                    let sz = usize::try_from(p_filesz).map_err(|_| "PT_INTERP size overflow")?;
+                    let end_i = o.checked_add(sz).ok_or("PT_INTERP range overflow")?;
+                    let slice = data
+                        .get(o..end_i)
+                        .ok_or("malformed ELF: PT_INTERP points outside file")?;
+                    let s = read_cstr(slice, 0);
+                    if s.is_empty() {
+                        return Err("malformed ELF: PT_INTERP contains empty interpreter".into());
                     }
+                    interpreter = Some(s);
                 }
                 PT_DYNAMIC => {
-                    if let (Ok(o), Ok(sz)) = (usize::try_from(p_offset), usize::try_from(p_filesz)) {
-                        pt_dynamic = Some((o, sz));
+                    let o = usize::try_from(p_offset).map_err(|_| "PT_DYNAMIC offset overflow")?;
+                    let sz = usize::try_from(p_filesz).map_err(|_| "PT_DYNAMIC size overflow")?;
+                    let end_i = o.checked_add(sz).ok_or("PT_DYNAMIC range overflow")?;
+                    if end_i > data.len() {
+                        return Err("malformed ELF: PT_DYNAMIC points outside file".into());
                     }
+                    pt_dynamic = Some((o, sz));
                 }
                 PT_GNU_STACK => {
                     saw_gnu_stack = true;
@@ -249,17 +254,37 @@ pub fn inspect_elf64_bytes(display_path: &str, data: &[u8]) -> Result<ElfReport,
         has_exec_stack = true;
     }
 
-    // Parse section headers (for stripped check & SHT_DYNAMIC fallback)
+    // Parse section headers (for stripped check & SHT_DYNAMIC fallback only; PT_DYNAMIC is authoritative)
     let mut has_symtab = false;
     let mut has_debug_section = false;
     let mut sec_dynamic: Option<(usize, usize, usize)> = None; // (off, size, sh_link)
-    let mut sections: Vec<(u32, u32, u64, u64, u32)> = Vec::new(); // (sh_name, sh_type, sh_offset, sh_size, sh_link)
+    let mut sections: Vec<(u32, u32, u64, u64, u32)> = Vec::new();
+    let mut e_shnum = raw_shnum;
+    let mut e_shstrndx = raw_shstrndx;
 
-    if e_shnum > 0 && e_shoff > 0 {
+    if e_shoff > 0 {
         if e_shentsize < 64 {
             return Err(format!("invalid ELF64 shentsize {}", e_shentsize));
         }
         let shoff = usize::try_from(e_shoff).map_err(|_| "e_shoff overflow")?;
+        // Per ELF64 spec: e_shnum == 0 means real count is in Shdr[0].sh_size;
+        // e_shstrndx == 0xffff (SHN_XINDEX) means real index is in Shdr[0].sh_link.
+        if e_shnum == 0 {
+            let end0 = shoff.checked_add(e_shentsize).ok_or("shdr0 overflow")?;
+            if end0 <= data.len() {
+                let real_num = end.u64(data, shoff + 32).ok_or("truncated shdr0 sh_size")?;
+                e_shnum = usize::try_from(real_num).map_err(|_| "extended e_shnum overflow")?;
+            }
+        }
+        if e_shstrndx == 0xffff && e_shnum > 0 {
+            let end0 = shoff.checked_add(e_shentsize).ok_or("shdr0 overflow")?;
+            if end0 <= data.len() {
+                e_shstrndx = end.u32(data, shoff + 40).ok_or("truncated shdr0 sh_link")? as usize;
+            }
+        }
+        if e_shnum > MAX_SHDRS {
+            return Err(format!("excessive section header count {}", e_shnum));
+        }
         for i in 0..e_shnum {
             let off = shoff
                 .checked_add(i.checked_mul(e_shentsize).ok_or("shdr offset overflow")?)
@@ -284,31 +309,33 @@ pub fn inspect_elf64_bytes(display_path: &str, data: &[u8]) -> Result<ElfReport,
             sections.push((sh_name, sh_type, sh_offset, sh_size, sh_link));
         }
 
-        // Check section names for `.debug*`
+        // Check section names for `.debug*` and `.zdebug*`
         if let Some(&(_, SHT_STRTAB, shstr_off, shstr_sz, _)) = sections.get(e_shstrndx)
             && let (Ok(o), Ok(sz)) = (usize::try_from(shstr_off), usize::try_from(shstr_sz))
             && let Some(shstrtab) = o.checked_add(sz).and_then(|e| data.get(o..e))
         {
             for &(sh_name, _, _, _, _) in &sections {
                 let name = read_cstr(shstrtab, sh_name as usize);
-                if name.starts_with(".debug") {
+                if name.starts_with(".debug") || name.starts_with(".zdebug") {
                     has_debug_section = true;
                 }
             }
         }
     }
 
-    // Extract DT_NEEDED libraries from SHT_DYNAMIC (preferred) or PT_DYNAMIC (works even if section headers stripped)
-    let mut needed_libs = Vec::new();
-    if let Some((dyn_off, dyn_sz, link_idx)) = sec_dynamic
+    // Authoritatively parse PT_DYNAMIC (what the Linux kernel / ld.so actually executes!).
+    // Never allow a fake SHT_DYNAMIC section header to override PT_DYNAMIC.
+    let needed_libs = if let Some((dyn_off, dyn_sz)) = pt_dynamic {
+        parse_dt_needed(data, end, dyn_off, dyn_sz, None, &load_segments)
+    } else if let Some((dyn_off, dyn_sz, link_idx)) = sec_dynamic
         && let Some(&(_, SHT_STRTAB, str_off, str_sz, _)) = sections.get(link_idx)
         && let (Ok(so), Ok(ssz)) = (usize::try_from(str_off), usize::try_from(str_sz))
         && let Some(dynstr) = so.checked_add(ssz).and_then(|e| data.get(so..e))
     {
-        needed_libs = parse_dt_needed(data, end, dyn_off, dyn_sz, Some(dynstr), &load_segments);
-    } else if let Some((dyn_off, dyn_sz)) = pt_dynamic {
-        needed_libs = parse_dt_needed(data, end, dyn_off, dyn_sz, None, &load_segments);
-    }
+        parse_dt_needed(data, end, dyn_off, dyn_sz, Some(dynstr), &load_segments)
+    } else {
+        Vec::new()
+    };
 
     let is_static = interpreter.is_none() && needed_libs.is_empty();
     let is_stripped = !has_symtab && !has_debug_section;

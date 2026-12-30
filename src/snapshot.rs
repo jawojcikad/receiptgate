@@ -1,5 +1,5 @@
 use crate::crypto::{sha256_bytes, sha256_file};
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -122,14 +122,20 @@ pub fn default_ignore_globs() -> Vec<String> {
         "node_modules".to_string(),
         "node_modules/**".to_string(),
         "*.receipt.json".to_string(),
+        "**/*.receipt.json".to_string(),
         "*.receipt.md".to_string(),
+        "**/*.receipt.md".to_string(),
     ]
 }
 
 pub fn build_globset(patterns: &[String]) -> Result<GlobSet, String> {
     let mut builder = GlobSetBuilder::new();
     for pat in patterns {
-        let glob = Glob::new(pat).map_err(|e| format!("invalid glob '{}': {}", pat, e))?;
+        // literal_separator(true): `*` must NOT cross `/` directory boundaries!
+        let glob = GlobBuilder::new(pat)
+            .literal_separator(true)
+            .build()
+            .map_err(|e| format!("invalid glob '{}': {}", pat, e))?;
         builder.add(glob);
     }
     builder

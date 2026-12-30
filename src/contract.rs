@@ -22,6 +22,7 @@ fn default_exit_codes() -> Vec<i32> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Contract {
     pub name: String,
     #[serde(default)]
@@ -43,6 +44,7 @@ pub struct Contract {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RequiresSpec {
     #[serde(default)]
     pub git_clean: Option<bool>,
@@ -53,6 +55,7 @@ pub struct RequiresSpec {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BudgetSpec {
     #[serde(default)]
     pub max_wall_ms: Option<u64>,
@@ -65,6 +68,7 @@ pub struct BudgetSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactBudget {
     pub path: String,
     pub max_bytes: u64,
@@ -73,6 +77,7 @@ pub struct ArtifactBudget {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnsuresSpec {
     #[serde(default = "default_exit_codes")]
     pub allow_exit_codes: Vec<i32>,
@@ -120,6 +125,7 @@ impl Default for EnsuresSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OracleSpec {
     pub name: String,
     pub cmd: Vec<String>,
@@ -221,6 +227,14 @@ impl Contract {
             if o.name.trim().is_empty() {
                 return Err("oracle 'name' cannot be empty".to_string());
             }
+            if let Some(ref target) = o.match_stdout_of
+                && !seen_oracles.contains(target)
+            {
+                return Err(format!(
+                    "oracle '{}' references unknown or later match_stdout_of '{}'",
+                    o.name, target
+                ));
+            }
             if !seen_oracles.insert(o.name.clone()) {
                 return Err(format!("duplicate oracle name '{}'", o.name));
             }
@@ -287,20 +301,13 @@ pub fn evaluate_requires(contract: &Contract, workspace: &Path) -> Vec<CheckResu
     }
 
     for rel in &contract.requires.required_files {
-        match safe_workspace_join(workspace, rel) {
-            Ok(p) => {
-                let exists = p.exists();
-                checks.push(CheckResult {
-                    phase: "requires".into(),
-                    rule: format!("requires.required_files:{}", rel),
-                    passed: exists,
-                    detail: if exists {
-                        "file present".into()
-                    } else {
-                        format!("missing required file '{}'", rel)
-                    },
-                });
-            }
+        match safe_workspace_existing_file(workspace, rel) {
+            Ok(_) => checks.push(CheckResult {
+                phase: "requires".into(),
+                rule: format!("requires.required_files:{}", rel),
+                passed: true,
+                detail: "file present inside workspace".into(),
+            }),
             Err(e) => checks.push(CheckResult {
                 phase: "requires".into(),
                 rule: format!("requires.required_files:{}", rel),

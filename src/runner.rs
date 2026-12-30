@@ -4,6 +4,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -75,8 +76,14 @@ pub fn run_measured(
     let child_stdout = child.stdout.take().expect("stdout piped");
     let child_stderr = child.stderr.take().expect("stderr piped");
 
-    let out_handle = thread::spawn(move || drain_stream(child_stdout, stream_to_terminal, false));
-    let err_handle = thread::spawn(move || drain_stream(child_stderr, stream_to_terminal, true));
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = out_tx.send(drain_stream(child_stdout, stream_to_terminal, false));
+    });
+    thread::spawn(move || {
+        let _ = err_tx.send(drain_stream(child_stderr, stream_to_terminal, true));
+    });
 
     let mut status: libc::c_int = 0;
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
@@ -149,11 +156,12 @@ pub fn run_measured(
     }
 
     let wall_ms = start.elapsed().as_millis() as u64;
-    let stdout = out_handle
-        .join()
+    // Bounded recv avoids hanging forever if a setsid() orphan inherited stdout/stderr pipes
+    let stdout = out_rx
+        .recv_timeout(Duration::from_millis(250))
         .unwrap_or_else(|_| empty_stream_digest());
-    let stderr = err_handle
-        .join()
+    let stderr = err_rx
+        .recv_timeout(Duration::from_millis(250))
         .unwrap_or_else(|_| empty_stream_digest());
 
     let (exit_code, signal) = decode_wait_status(status);

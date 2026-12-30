@@ -95,18 +95,19 @@ SUBCOMMANDS:
           --no-trace            Disable auto-tracing (contract syscall rules fail closed)
           --quiet               Do not echo child stdout/stderr to terminal
 
-    verify <receipt.json> [--pubkey <path>] [--contract <path>] [--check-workspace <dir>] [--allow-fail]
+    verify <receipt.json> [--pubkey <path>] [--contract <path> | --preset <name>] [--check-workspace <dir>] [--allow-fail]
         Offline cryptographic verification of hash chain, verdict integrity,
-        Ed25519 attestation, pinned contract hash, and optional live workspace/artifact drift.
+        Ed25519 attestation, pinned contract/preset hash, and optional live workspace/artifact drift.
         Fails closed if receipt verdict is FAIL unless --allow-fail is passed.
 
     replay <receipt.json> --pubkey <path> [OPTIONS]
         Re-execute an attested receipt's command and verify deterministic reproducibility
-        (exit code, stdout SHA-256, post-tree Merkle root, artifacts, ELF hashes, and oracles).
+        (exit code, signal, timeout, stdout SHA-256, post-tree Merkle root, artifacts, ELF hashes, and oracles).
         Fails closed unless --pubkey verifies the receipt (or --unsafe-allow-unsigned is passed).
         Options:
           --pubkey <path>          Required Ed25519 public key that signed <receipt.json>
           --contract <path>        Pin contract SHA-256 and re-run its oracles
+          --preset <name>          Pin built-in preset SHA-256 (agent-safe | rust-release | strict-offline)
           --workspace <dir>        Workspace directory to replay inside (default: current dir)
           --isolate                Force Linux bwrap namespace isolation during replay
           --allow-pre-drift        Allow replay even if current pre-tree differs from original
@@ -132,6 +133,10 @@ fn cmd_init(args: &[String]) -> Result<u8, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(0);
+            }
             "--out" => {
                 i += 1;
                 out = PathBuf::from(args.get(i).ok_or("--out requires a path")?);
@@ -153,6 +158,13 @@ fn cmd_init(args: &[String]) -> Result<u8, String> {
         ));
     }
 
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory {}: {}", parent.display(), e))?;
+    }
+
     let content = preset_contract_toml(&preset)?;
     fs::write(&out, content)
         .map_err(|e| format!("failed to write {}: {}", out.display(), e))?;
@@ -167,6 +179,10 @@ fn cmd_keygen(args: &[String]) -> Result<u8, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(0);
+            }
             "--out-dir" => {
                 i += 1;
                 out_dir = PathBuf::from(args.get(i).ok_or("--out-dir requires a path")?);
@@ -263,6 +279,10 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
             break;
         }
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(0);
+            }
             "--contract" => {
                 i += 1;
                 contract_path = PathBuf::from(args.get(i).ok_or("--contract requires a path")?);
@@ -332,10 +352,10 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
 
     let workspace = fs::canonicalize(&workspace)
         .map_err(|e| format!("invalid workspace {}: {}", workspace.display(), e))?;
-    let (contract, contract_raw) = if let Some(ref preset) = preset_name {
+    let (mut contract, contract_raw) = if let Some(ref preset) = preset_name {
         Contract::load_preset(preset)?
     } else {
-        if !explicit_contract && !contract_path.exists() {
+        if !explicit_contract {
             let ws_contract = workspace.join("receiptgate.toml");
             if ws_contract.exists() {
                 contract_path = ws_contract;
@@ -347,6 +367,31 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
         Some(p) => Some(load_signing_key(p)?),
         None => None,
     };
+
+    // Exclude receipt/summary output files that reside inside workspace so writing them
+    // after post_snapshot never triggers false workspace drift during `verify --check-workspace`.
+    let cwd_now = env::current_dir().unwrap_or_else(|_| workspace.clone());
+    for opt_out in [
+        Some(&out_path),
+        summary_md_path.as_ref(),
+        pr_comment_path.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let abs = if opt_out.is_absolute() {
+            opt_out.clone()
+        } else {
+            cwd_now.join(opt_out)
+        };
+        let norm = PathBuf::from(trace::normalize_lexical(&abs));
+        if let Ok(rel) = norm.strip_prefix(&workspace) {
+            let rel_s = rel.to_string_lossy().replace('\\', "/");
+            if !rel_s.is_empty() && !contract.ignore_globs.contains(&rel_s) {
+                contract.ignore_globs.push(rel_s);
+            }
+        }
+    }
 
     let ignore_globs = contract.effective_ignore_globs();
     let pre_snapshot = snapshot_workspace(&workspace, &ignore_globs)?;
@@ -507,7 +552,8 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory {}: {}", parent.display(), e))?;
     }
     let json = serde_json::to_string_pretty(&receipt)
         .map_err(|e| format!("failed to serialize receipt JSON: {}", e))?;
@@ -518,7 +564,8 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
         if let Some(parent) = md_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory {}: {}", parent.display(), e))?;
         }
         let md = render_markdown_summary(&receipt);
         fs::write(&md_path, md)
@@ -529,7 +576,8 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
         if let Some(parent) = pr_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory {}: {}", parent.display(), e))?;
         }
         let pr_md = render_pr_comment(&receipt);
         fs::write(&pr_path, pr_md)
@@ -546,18 +594,27 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
 }
 
 fn cmd_verify(args: &[String]) -> Result<u8, String> {
-    if args.is_empty() {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        if !args.is_empty() {
+            print_usage();
+            return Ok(0);
+        }
         return Err("verify requires <receipt.json>".into());
     }
     let receipt_path = PathBuf::from(&args[0]);
     let mut pubkey: Option<PathBuf> = None;
     let mut contract: Option<PathBuf> = None;
+    let mut preset_name: Option<String> = None;
     let mut check_workspace: Option<PathBuf> = None;
     let mut allow_fail = false;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(0);
+            }
             "--pubkey" => {
                 i += 1;
                 pubkey = Some(PathBuf::from(args.get(i).ok_or("--pubkey requires a path")?));
@@ -567,6 +624,10 @@ fn cmd_verify(args: &[String]) -> Result<u8, String> {
                 contract = Some(PathBuf::from(
                     args.get(i).ok_or("--contract requires a path")?,
                 ));
+            }
+            "--preset" => {
+                i += 1;
+                preset_name = Some(args.get(i).ok_or("--preset requires a name")?.clone());
             }
             "--check-workspace" => {
                 i += 1;
@@ -580,6 +641,18 @@ fn cmd_verify(args: &[String]) -> Result<u8, String> {
         i += 1;
     }
 
+    if contract.is_some() && preset_name.is_some() {
+        return Err("cannot specify both --contract and --preset for verify".into());
+    }
+
+    let preset_pin: Option<(String, String)> = match preset_name {
+        Some(ref name) => {
+            let raw = preset_contract_toml(name)?;
+            Some((name.clone(), crypto::sha256_bytes(raw.as_bytes())))
+        }
+        None => None,
+    };
+
     let raw = fs::read_to_string(&receipt_path)
         .map_err(|e| format!("failed to read {}: {}", receipt_path.display(), e))?;
     let envelope: ReceiptEnvelope = serde_json::from_str(&raw)
@@ -589,6 +662,9 @@ fn cmd_verify(args: &[String]) -> Result<u8, String> {
         &envelope,
         pubkey.as_deref(),
         contract.as_deref(),
+        preset_pin
+            .as_ref()
+            .map(|(n, h)| (n.as_str(), h.as_str())),
         check_workspace.as_deref(),
         allow_fail,
     ) {
@@ -615,12 +691,17 @@ fn cmd_verify(args: &[String]) -> Result<u8, String> {
 }
 
 fn cmd_replay(args: &[String]) -> Result<u8, String> {
-    if args.is_empty() {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        if !args.is_empty() {
+            print_usage();
+            return Ok(0);
+        }
         return Err("replay requires <receipt.json>".into());
     }
     let receipt_path = PathBuf::from(&args[0]);
     let mut pubkey: Option<PathBuf> = None;
     let mut contract_path: Option<PathBuf> = None;
+    let mut preset_name: Option<String> = None;
     let mut workspace = env::current_dir().map_err(|e| format!("cwd error: {}", e))?;
     let mut force_isolate = false;
     let mut allow_pre_drift = false;
@@ -630,6 +711,10 @@ fn cmd_replay(args: &[String]) -> Result<u8, String> {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(0);
+            }
             "--pubkey" => {
                 i += 1;
                 pubkey = Some(PathBuf::from(args.get(i).ok_or("--pubkey requires a path")?));
@@ -639,6 +724,10 @@ fn cmd_replay(args: &[String]) -> Result<u8, String> {
                 contract_path = Some(PathBuf::from(
                     args.get(i).ok_or("--contract requires a path")?,
                 ));
+            }
+            "--preset" => {
+                i += 1;
+                preset_name = Some(args.get(i).ok_or("--preset requires a name")?.clone());
             }
             "--workspace" => {
                 i += 1;
@@ -653,6 +742,10 @@ fn cmd_replay(args: &[String]) -> Result<u8, String> {
         i += 1;
     }
 
+    if contract_path.is_some() && preset_name.is_some() {
+        return Err("cannot specify both --contract and --preset for replay".into());
+    }
+
     if pubkey.is_none() && !unsafe_allow_unsigned {
         return Err(
             "FAIL-CLOSED: replay executes the command recorded in the receipt and requires --pubkey <path> (or --unsafe-allow-unsigned)"
@@ -660,16 +753,27 @@ fn cmd_replay(args: &[String]) -> Result<u8, String> {
         );
     }
 
+    let preset_loaded: Option<(String, Contract, String)> = match preset_name {
+        Some(ref name) => {
+            let (c, raw) = Contract::load_preset(name)?;
+            Some((name.clone(), c, crypto::sha256_bytes(raw.as_bytes())))
+        }
+        None => None,
+    };
+
     let raw = fs::read_to_string(&receipt_path)
         .map_err(|e| format!("failed to read {}: {}", receipt_path.display(), e))?;
     let orig: ReceiptEnvelope = serde_json::from_str(&raw)
         .map_err(|e| format!("invalid receipt JSON {}: {}", receipt_path.display(), e))?;
 
-    // 1. Verify receipt authenticity & contract pinning BEFORE executing anything
+    // 1. Verify receipt authenticity & contract/preset pinning BEFORE executing anything
     if let Err(errs) = verify_receipt(
         &orig,
         pubkey.as_deref(),
         contract_path.as_deref(),
+        preset_loaded
+            .as_ref()
+            .map(|(n, _, h)| (n.as_str(), h.as_str())),
         None,
         false,
     ) {
@@ -707,17 +811,19 @@ fn cmd_replay(args: &[String]) -> Result<u8, String> {
         ));
     }
 
-    let loaded_contract = match &contract_path {
-        Some(cp) => Some(Contract::load(cp)?.0),
-        None => None,
+    let loaded_contract = match (&contract_path, preset_loaded) {
+        (Some(cp), _) => Some(Contract::load(cp)?.0),
+        (None, Some((_, c, _))) => Some(c),
+        (None, None) => None,
     };
 
-    // 3. Re-execute command (preserving isolation if requested or used in original)
+    // 3. Re-execute command preserving exact recorded SandboxSpec (including mask_files & ro_binds!)
     let use_isolate = force_isolate || p.sandbox.is_some();
     let exec_argv = if use_isolate {
         let sb_spec = loaded_contract
             .as_ref()
             .map(|c| c.sandbox.clone())
+            .or_else(|| p.sandbox.as_ref().map(|s| s.spec.clone()))
             .unwrap_or_default();
         let deny_net = p
             .sandbox
@@ -734,13 +840,24 @@ fn cmd_replay(args: &[String]) -> Result<u8, String> {
     let replay_outcome = run_measured(&exec_argv, &workspace, timeout, false)?;
     let live_post = snapshot_workspace(&workspace, &p.ignore_globs)?;
 
-    // 4. Compare deterministic outputs
-    if replay_outcome.exit_code == p.execution.exit_code {
-        matches.push(format!("exit_code matched ({:?})", replay_outcome.exit_code));
+    // 4. Compare deterministic outputs (including exit_code, signal, AND timed_out!)
+    if replay_outcome.exit_code == p.execution.exit_code
+        && replay_outcome.signal == p.execution.signal
+        && replay_outcome.timed_out == p.execution.timed_out
+    {
+        matches.push(format!(
+            "termination matched (exit={:?}, signal={:?}, timed_out={})",
+            replay_outcome.exit_code, replay_outcome.signal, replay_outcome.timed_out
+        ));
     } else {
         mismatches.push(format!(
-            "exit_code diverged: original={:?}, replay={:?}",
-            p.execution.exit_code, replay_outcome.exit_code
+            "termination diverged: original=(exit={:?}, sig={:?}, to={}), replay=(exit={:?}, sig={:?}, to={})",
+            p.execution.exit_code,
+            p.execution.signal,
+            p.execution.timed_out,
+            replay_outcome.exit_code,
+            replay_outcome.signal,
+            replay_outcome.timed_out
         ));
     }
 
@@ -814,7 +931,9 @@ fn cmd_replay(args: &[String]) -> Result<u8, String> {
                     let stdout_required = strict_oracle_stdout || orig_o.matched_oracle.is_some();
                     let stdout_same = ro.outcome.stdout.sha256 == orig_o.outcome.stdout.sha256;
                     let status_same = ro.passed == orig_o.passed
-                        && ro.outcome.exit_code == orig_o.outcome.exit_code;
+                        && ro.outcome.exit_code == orig_o.outcome.exit_code
+                        && ro.outcome.signal == orig_o.outcome.signal
+                        && ro.outcome.timed_out == orig_o.outcome.timed_out;
                     if status_same && (!stdout_required || stdout_same) {
                         matches.push(format!(
                             "oracle '{}' reproduced (passed={}, stdout={})",
@@ -874,6 +993,10 @@ fn cmd_replay(args: &[String]) -> Result<u8, String> {
 }
 
 fn cmd_diff(args: &[String]) -> Result<u8, String> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_usage();
+        return Ok(0);
+    }
     if args.len() != 2 {
         return Err("diff requires exactly two arguments: <receipt_a.json> <receipt_b.json>".into());
     }
@@ -1107,14 +1230,14 @@ mod tests {
         .unwrap();
 
         // Default verify must fail closed on verdict=FAIL
-        assert!(verify_receipt(&env, None, None, None, false).is_err());
+        assert!(verify_receipt(&env, None, None, None, None, false).is_err());
         // Explicit --allow-fail accepts authentic FAIL receipt
-        assert!(verify_receipt(&env, None, None, None, true).is_ok());
+        assert!(verify_receipt(&env, None, None, None, None, true).is_ok());
 
         // Short UTF-8 hash tampering must return Err, NOT panic
         let mut malformed = env.clone();
         malformed.receipt_sha256 = "🔥🔥".into();
-        assert!(verify_receipt(&malformed, None, None, None, true).is_err());
+        assert!(verify_receipt(&malformed, None, None, None, None, true).is_err());
         // Formatting summary/diff on short UTF-8 hashes must also not panic
         let _ = render_markdown_summary(&malformed);
         let _ = diff_receipts(&malformed, &env);
@@ -1311,5 +1434,97 @@ required_files = ["../../etc/passwd"]
         assert!(pr.contains("<!-- receiptgate-pr-proof -->"));
         assert!(pr.contains("Verified by <a href=\"https://github.com/jawojcikad/receiptgate\">"));
         assert!(pr.contains("line1 line2\\|pipe"));
+    }
+
+    #[test]
+    fn test_toml_rejects_unknown_fields_and_invalid_oracle_ref() {
+        assert!(toml::from_str::<Contract>("name = \"x\"\n[ensures]\ndeny_networks = true\n").is_err());
+        let bad_ref: Contract = toml::from_str(
+            r#"
+name = "bad-ref"
+[[oracle]]
+name = "a"
+cmd = ["true"]
+match_stdout_of = "nonexistent"
+"#,
+        )
+        .unwrap();
+        assert!(bad_ref.validate().is_err());
+    }
+
+    #[test]
+    fn test_globset_star_does_not_cross_slash() {
+        let gs = snapshot::build_globset(&["*.txt".to_string()]).unwrap();
+        assert!(gs.is_match("top.txt"));
+        assert!(!gs.is_match(".github/workflows/evil.txt"));
+    }
+
+    #[test]
+    fn test_verify_rejects_empty_checks_as_pass() {
+        let empty = snapshot::TreeSnapshot {
+            file_count: 0,
+            total_bytes: 0,
+            merkle_root_sha256: "a".repeat(64),
+            files: BTreeMap::new(),
+        };
+        let diff = diff_snapshots(&empty, &empty);
+        let (contract, raw) = Contract::load_preset("agent-safe").unwrap();
+        let mut env = build_receipt(
+            BuildReceiptInput {
+                workspace_root: "/tmp".into(),
+                contract,
+                contract_raw: raw,
+                pre_snapshot: empty.clone(),
+                post_snapshot: empty,
+                tree_diff: diff,
+                execution: unexecuted_outcome(&["true".into()]),
+                sandbox: None,
+                syscall_audit: None,
+                artifacts: Vec::new(),
+                elf_reports: Vec::new(),
+                oracles: Vec::new(),
+                checks: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(env.payload.verdict, "FAIL");
+        // Even if someone tampers verdict to PASS, verify must reject it!
+        env.payload.verdict = "PASS".into();
+        assert!(verify_receipt(&env, None, None, None, None, true).is_err());
+    }
+
+    #[test]
+    fn test_strace_catches_proc_self_root_renameat_dirfd_and_mkdir() {
+        let sample = r#"
+3001 openat(AT_FDCWD, "/proc/self/root/tmp/victim.txt", O_WRONLY|O_CREAT, 0644) = 3
+3001 renameat2(AT_FDCWD, "src.txt", 5</tmp>, "escaped.txt", 0) = 0
+3001 mkdir("/tmp/evil_dir", 0755) = 0
+"#;
+        let audit = trace::parse_strace_text(sample, Path::new("/workspace"));
+        assert!(audit.external_writes.contains(&"/tmp/victim.txt".to_string()));
+        assert!(audit.external_writes.contains(&"/tmp/escaped.txt".to_string()));
+        assert!(audit.external_writes.contains(&"/tmp/evil_dir".to_string()));
+    }
+
+    #[test]
+    fn test_elf_extended_shnum_catches_symtab() {
+        // ELF64 with e_shnum = 0, Shdr[0].sh_size = 2, Shdr[1].sh_type = SHT_SYMTAB (2)
+        let mut buf = vec![0u8; 64 + 64 * 2];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2;
+        buf[5] = 1;
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // x86_64
+        buf[40..48].copy_from_slice(&64u64.to_le_bytes()); // e_shoff = 64
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize = 64
+        buf[60..62].copy_from_slice(&0u16.to_le_bytes()); // e_shnum = 0 (extended!)
+        // Shdr[0].sh_size (at offset 64 + 32) = 2
+        buf[96..104].copy_from_slice(&2u64.to_le_bytes());
+        // Shdr[1].sh_type (at offset 128 + 4) = SHT_SYMTAB (2)
+        buf[132..136].copy_from_slice(&2u32.to_le_bytes());
+
+        let rep = elf::inspect_elf64_bytes("ext.elf", &buf).unwrap();
+        assert!(!rep.is_stripped, "extended e_shnum=0 SHT_SYMTAB must be detected!");
     }
 }
