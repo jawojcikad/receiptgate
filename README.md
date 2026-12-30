@@ -32,12 +32,27 @@ With `--preset agent-safe --isolate --trace`, ReceiptGate automatically:
 
 ### 3. Drop into GitHub Actions (Auto-Posts PR Proof Block)
 ```yaml
-- uses: jawojcikad/receiptgate@v0.2.1
+- uses: jawojcikad/receiptgate@v0
   with:
     command: "cargo test"
     preset: "rust-release"
     post-pr-comment: "true"
 ```
+
+#### GitHub Action Inputs & Outputs
+
+| Input | Default | Description |
+| :--- | :--- | :--- |
+| `command` | *(required)* | Shell command to execute under ReceiptGate (e.g. `cargo test`) |
+| `contract` | `""` | Path to a custom `receiptgate.toml` contract (overrides `preset`) |
+| `preset` | `agent-safe` | Built-in zero-config preset: `agent-safe`, `rust-release`, or `strict-offline` |
+| `isolate` | `false` | Run inside Linux `bwrap` mount/net/PID/IPC/UTS namespaces |
+| `trace` | `true` | Enable native Linux `x86_64` `ptrace` syscall auditing |
+| `version` | `latest` | ReceiptGate release tag to download (e.g. `v0.2.2` or `latest`) |
+| `receipt-out` | `receiptgate.receipt.json` | Output path for the Ed25519-signed JSON receipt |
+| `post-pr-comment` | `false` | Post/update a collapsible PR Proof Block comment (requires `pull-requests: write`) |
+
+**Outputs:** `verdict` (`PASS` / `FAIL`), `receipt-path` (signed JSON receipt), and `pubkey-path` (matching Ed25519 public key for downstream `receiptgate verify`).
 
 ---
 

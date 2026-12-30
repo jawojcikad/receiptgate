@@ -3,7 +3,7 @@ name: Release Binary & Self-Attested Receipt
 on:
   push:
     tags:
-      - "v*"
+      - "v*.*.*"
   workflow_dispatch:
 
 permissions:
@@ -13,7 +13,7 @@ jobs:
   release-linux-x86_64:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -87,4 +87,11 @@ jobs:
             gh release edit "$TAG" --notes-file "$NOTES"
           else
             gh release create "$TAG" "${DIST}"/* --title "ReceiptGate ${TAG}" --notes-file "$NOTES"
+          fi
+
+          # Keep major floating tag (e.g. v0 or v1) pointing at the latest stable semver release
+          MAJOR_TAG="$(echo "$TAG" | sed -E 's/^(v[0-9]+)\..*/\1/')"
+          if [ "$MAJOR_TAG" != "$TAG" ] && echo "$MAJOR_TAG" | grep -qE '^v[0-9]+$'; then
+            git tag -f "$MAJOR_TAG" "$TAG"
+            git push -f origin "$MAJOR_TAG"
           fi

@@ -4,13 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 jobs:
   verify-and-dogfood:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -57,3 +56,26 @@ jobs:
           if [ -f /tmp/ci.receipt.md ]; then
             cat /tmp/ci.receipt.md >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  test-marketplace-action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Smoke-test composite action (uses ./)
+        id: gate
+        uses: ./
+        with:
+          command: "echo marketplace-action-ok"
+          preset: "agent-safe"
+          trace: "true"
+          receipt-out: "/tmp/action-smoke.receipt.json"
+
+      - name: Verify emitted action outputs and Ed25519 signature
+        run: |
+          set -euo pipefail
+          test "${{ steps.gate.outputs.verdict }}" = "PASS"
+          test -f "${{ steps.gate.outputs.receipt-path }}"
+          test -f "${{ steps.gate.outputs.pubkey-path }}"
+          receiptgate verify "${{ steps.gate.outputs.receipt-path }}" \
+            --pubkey "${{ steps.gate.outputs.pubkey-path }}"

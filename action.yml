@@ -1,5 +1,6 @@
-name: "ReceiptGate Proof Gate"
-description: "Run any command or coding agent under kernel-measured execution contracts and emit a signed, offline-verifiable PR Proof Block."
+name: "ReceiptGate Kernel Contract Gate"
+author: "jawojcikad"
+description: "Enforce Linux ptrace/bwrap contracts, wait4 RSS budgets, ELF64 checks, and Ed25519 PR Proof Blocks."
 branding:
   icon: "shield"
   color: "gray-dark"
@@ -25,7 +26,7 @@ inputs:
     required: false
     default: "true"
   version:
-    description: "ReceiptGate release tag to download (e.g. v0.2.1 or latest)"
+    description: "ReceiptGate release tag to download (e.g. v0.2.2 or latest)"
     required: false
     default: "latest"
   receipt-out:
@@ -39,8 +40,11 @@ inputs:
 
 outputs:
   receipt-path:
-    description: "Path to generated JSON receipt"
+    description: "Path to the generated Ed25519-signed JSON receipt"
     value: ${{ inputs.receipt-out }}
+  pubkey-path:
+    description: "Path to the Ed25519 public key matching the signed receipt"
+    value: ${{ steps.run_gate.outputs.pubkey-path }}
   verdict:
     description: "Gate verdict (PASS or FAIL)"
     value: ${{ steps.run_gate.outputs.verdict }}
@@ -54,6 +58,13 @@ runs:
         RG_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
+        OS="$(uname -s)"
+        ARCH="$(uname -m)"
+        if [ "$OS" != "Linux" ] || [ "$ARCH" != "x86_64" ]; then
+          echo "::error::ReceiptGate Action currently requires a Linux x86_64 runner (detected ${OS}/${ARCH})."
+          exit 1
+        fi
+
         BIN_DIR="${RUNNER_TEMP}/receiptgate-bin"
         mkdir -p "$BIN_DIR"
         if [ "$RG_VERSION" = "latest" ]; then
@@ -82,6 +93,7 @@ runs:
         set -euo pipefail
         KEY_DIR="${RUNNER_TEMP}/receiptgate-keys"
         PR_MD="${RUNNER_TEMP}/receiptgate-pr.md"
+        PUB_OUT="${KEY_DIR}/action.pub"
         receiptgate keygen --out-dir "$KEY_DIR" --name action --force
 
         ARGS=(run --sign-key "${KEY_DIR}/action.priv" --out "$RG_OUT" --pr-comment "$PR_MD")
@@ -103,6 +115,8 @@ runs:
         receiptgate "${ARGS[@]}" -- sh -c "$RG_COMMAND"
         RC=$?
         set -e
+
+        echo "pubkey-path=${PUB_OUT}" >> "$GITHUB_OUTPUT"
 
         if [ "$RC" -eq 0 ]; then
           echo "verdict=PASS" >> "$GITHUB_OUTPUT"
@@ -132,7 +146,11 @@ runs:
         EXISTING_ID=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" \
           --jq '.[] | select(.body | contains("<!-- receiptgate-pr-proof -->")) | .id' | head -n 1 || true)
         if [ -n "$EXISTING_ID" ]; then
-          gh api -X PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" -F "body=@${PR_MD}" >/dev/null
+          if ! gh api -X PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" -F "body=@${PR_MD}" >/dev/null 2>&1; then
+            echo "::warning::Could not update PR Proof Block comment (check pull-requests: write permission)."
+          fi
         else
-          gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" -F "body=@${PR_MD}" >/dev/null
+          if ! gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" -F "body=@${PR_MD}" >/dev/null 2>&1; then
+            echo "::warning::Could not post PR Proof Block comment (check pull-requests: write permission; fork PRs have read-only tokens)."
+          fi
         fi
