@@ -14,9 +14,9 @@ inputs:
     required: false
     default: ""
   preset:
-    description: "Built-in zero-config preset (agent-safe | rust-release | strict-offline) used when contract is omitted"
+    description: "Built-in zero-config preset (agent-safe | rust-release | strict-offline; defaults to agent-safe when contract is omitted)"
     required: false
-    default: "agent-safe"
+    default: ""
   isolate:
     description: "Run inside Linux bwrap namespace sandbox (auto-installs bubblewrap on Ubuntu if missing)"
     required: false
@@ -26,7 +26,7 @@ inputs:
     required: false
     default: "true"
   version:
-    description: "ReceiptGate release tag to download (e.g. v0.2.3 or latest)"
+    description: "ReceiptGate release tag to download (e.g. v0.2.4 or latest)"
     required: false
     default: "latest"
   receipt-out:
@@ -38,7 +38,7 @@ inputs:
     required: false
     default: "false"
   comment-id:
-    description: "Unique marker ID for PR comments (prevents matrix/multi-job steps from overwriting each other)"
+    description: "Unique marker ID ([A-Za-z0-9._-]+) for PR comments (prevents matrix/multi-job steps from overwriting each other)"
     required: false
     default: "default"
 
@@ -61,6 +61,8 @@ runs:
       env:
         RG_VERSION: ${{ inputs.version }}
         RG_ISOLATE: ${{ inputs.isolate }}
+        RG_PRESET: ${{ inputs.preset }}
+        RG_CONTRACT: ${{ inputs.contract }}
       run: |
         set -euo pipefail
         OS="$(uname -s)"
@@ -70,12 +72,26 @@ runs:
           exit 1
         fi
 
-        if [ "$RG_ISOLATE" = "true" ] && ! command -v bwrap >/dev/null 2>&1; then
+        if ! [[ "$RG_VERSION" =~ ^(latest|v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?)$ ]]; then
+          echo "::error::Invalid version '${RG_VERSION}': expected 'latest' or a semver tag like 'v0.2.4'."
+          exit 1
+        fi
+
+        NEEDS_BWRAP="false"
+        if [ "$RG_ISOLATE" = "true" ]; then
+          NEEDS_BWRAP="true"
+        elif [ -z "$RG_CONTRACT" ] && [ "$RG_PRESET" = "strict-offline" ]; then
+          NEEDS_BWRAP="true"
+        elif [ -n "$RG_CONTRACT" ] && [ -f "$RG_CONTRACT" ] && grep -Eq '^[[:space:]]*isolate[[:space:]]*=[[:space:]]*true([[:space:]]*(#.*)?)?$' "$RG_CONTRACT"; then
+          NEEDS_BWRAP="true"
+        fi
+
+        if [ "$NEEDS_BWRAP" = "true" ] && ! command -v bwrap >/dev/null 2>&1; then
           if command -v apt-get >/dev/null 2>&1; then
-            echo "Installing bubblewrap for --isolate..."
+            echo "Installing bubblewrap for namespace isolation..."
             sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap >/dev/null
           else
-            echo "::error::isolate='true' requires 'bwrap' (bubblewrap), which is not installed on this runner."
+            echo "::error::Namespace isolation requires 'bwrap' (bubblewrap), which is not installed on this runner."
             exit 1
           fi
         fi
@@ -89,7 +105,16 @@ runs:
         fi
         curl -fsSL "${BASE_URL}/receiptgate-linux-x86_64" -o "${BIN_DIR}/receiptgate-linux-x86_64"
         curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${BIN_DIR}/SHA256SUMS.txt"
-        (cd "$BIN_DIR" && grep "receiptgate-linux-x86_64" SHA256SUMS.txt | sha256sum -c -)
+        (
+          cd "$BIN_DIR"
+          SUM_LINE="$(awk '$2 == "receiptgate-linux-x86_64" || $2 == "*receiptgate-linux-x86_64"' SHA256SUMS.txt)"
+          SUM_COUNT="$(printf '%s\n' "$SUM_LINE" | awk 'NF {c++} END {print c+0}')"
+          if [ "$SUM_COUNT" -ne 1 ]; then
+            echo "::error::Expected exactly 1 SHA256SUMS.txt entry for receiptgate-linux-x86_64, found ${SUM_COUNT}."
+            exit 1
+          fi
+          printf '%s\n' "$SUM_LINE" | sha256sum -c -
+        )
         mv "${BIN_DIR}/receiptgate-linux-x86_64" "${BIN_DIR}/receiptgate"
         chmod 0755 "${BIN_DIR}/receiptgate"
         echo "$BIN_DIR" >> "$GITHUB_PATH"
@@ -107,17 +132,33 @@ runs:
         RG_COMMENT_ID: ${{ inputs.comment-id }}
       run: |
         set -euo pipefail
+        if [ -n "$RG_CONTRACT" ] && [ -n "$RG_PRESET" ]; then
+          echo "::error::Cannot specify both 'contract' and 'preset' inputs."
+          exit 1
+        fi
+        if ! [[ "$RG_COMMENT_ID" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+          echo "::error::Invalid comment-id '${RG_COMMENT_ID}': must be 1..64 chars of [A-Za-z0-9._-]."
+          exit 1
+        fi
+        case "$RG_OUT" in
+          *$'\n'*|*$'\r'*)
+            echo "::error::Invalid receipt-out path: must not contain newlines."
+            exit 1
+            ;;
+        esac
+
         STEP_DIR="$(mktemp -d "${RUNNER_TEMP}/rg-step-XXXXXX")"
         KEY_DIR="${STEP_DIR}/keys"
         PR_MD="${STEP_DIR}/pr.md"
         PUB_OUT="${KEY_DIR}/action.pub"
+        trap 'rm -f "${KEY_DIR}/action.priv"' EXIT
         receiptgate keygen --out-dir "$KEY_DIR" --name action --force
 
-        ARGS=(run --sign-key "${KEY_DIR}/action.priv" --out "$RG_OUT" --pr-comment "$PR_MD")
+        ARGS=(run --sign-key "${KEY_DIR}/action.priv" --out "$RG_OUT" --pr-comment "$PR_MD" --comment-id "$RG_COMMENT_ID")
         if [ -n "$RG_CONTRACT" ]; then
           ARGS+=(--contract "$RG_CONTRACT")
         else
-          ARGS+=(--preset "$RG_PRESET")
+          ARGS+=(--preset "${RG_PRESET:-agent-safe}")
         fi
         if [ "$RG_ISOLATE" = "true" ]; then
           ARGS+=(--isolate)
@@ -132,12 +173,24 @@ runs:
         receiptgate "${ARGS[@]}" -- sh -c "$RG_COMMAND"
         RC=$?
         set -e
+        rm -f "${KEY_DIR}/action.priv"
 
-        echo "pr-md-path=${PR_MD}" >> "$GITHUB_OUTPUT"
+        EOF_DELIM="RG_EOF_$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')"
+        {
+          echo "pr-md-path<<${EOF_DELIM}"
+          echo "${PR_MD}"
+          echo "${EOF_DELIM}"
+        } >> "$GITHUB_OUTPUT"
 
         if [ -f "$RG_OUT" ]; then
-          echo "receipt-path=${RG_OUT}" >> "$GITHUB_OUTPUT"
-          echo "pubkey-path=${PUB_OUT}" >> "$GITHUB_OUTPUT"
+          {
+            echo "receipt-path<<${EOF_DELIM}"
+            echo "${RG_OUT}"
+            echo "${EOF_DELIM}"
+            echo "pubkey-path<<${EOF_DELIM}"
+            echo "${PUB_OUT}"
+            echo "${EOF_DELIM}"
+          } >> "$GITHUB_OUTPUT"
         else
           echo "receipt-path=" >> "$GITHUB_OUTPUT"
           echo "pubkey-path=" >> "$GITHUB_OUTPUT"
@@ -152,9 +205,6 @@ runs:
         fi
 
         if [ -f "$PR_MD" ]; then
-          # Scope HTML comment marker by comment-id so matrix/multi-step jobs don't clobber each other
-          MARKER="<!-- receiptgate-pr-proof:${RG_COMMENT_ID} -->"
-          sed -i "s|<!-- receiptgate-pr-proof -->|${MARKER}|" "$PR_MD"
           cat "$PR_MD" >> "$GITHUB_STEP_SUMMARY"
         fi
 
@@ -174,9 +224,14 @@ runs:
         if [ -z "$PR_MD" ] || [ ! -f "$PR_MD" ]; then
           exit 0
         fi
+        if ! [[ "$RG_COMMENT_ID" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+          echo "::error::Invalid comment-id '${RG_COMMENT_ID}'."
+          exit 1
+        fi
         MARKER="<!-- receiptgate-pr-proof:${RG_COMMENT_ID} -->"
         EXISTING_ID=$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
-          --jq --arg m "$MARKER" '.[] | select(.body | contains($m)) | .id' | head -n 1 || true)
+          | jq -r --arg m "$MARKER" '.[] | select(.body | contains($m)) | .id' \
+          | head -n 1 || true)
         if [ -n "$EXISTING_ID" ]; then
           if ! gh api -X PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" -F "body=@${PR_MD}" >/dev/null 2>&1; then
             echo "::warning::Could not update PR Proof Block comment (check pull-requests: write permission)."

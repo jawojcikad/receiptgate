@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -142,6 +142,56 @@ pub fn default_ignore_globs() -> Vec<String> {
     ]
 }
 
+/// Escapes glob metacharacters so a literal relative path cannot act as a wildcard in `GlobSet`.
+pub fn escape_glob_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        if matches!(ch, '*' | '?' | '[' | ']' | '{' | '}') {
+            out.push('[');
+            out.push(ch);
+            out.push(']');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Returns true iff `pat` is an unambiguous literal relative path produced by `escape_glob_literal`
+/// (i.e. contains no unescaped wildcards or character classes and no path traversal).
+pub fn is_escaped_literal_glob(pat: &str) -> bool {
+    if pat.is_empty() || pat.starts_with('/') {
+        return false;
+    }
+    let mut unescaped = String::with_capacity(pat.len());
+    let mut chars = pat.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' | '?' | '{' | '}' | ']' => return false,
+            '[' => {
+                let Some(inner) = chars.next() else {
+                    return false;
+                };
+                if !matches!(inner, '*' | '?' | '[' | ']' | '{' | '}') {
+                    return false;
+                }
+                if chars.next() != Some(']') {
+                    return false;
+                }
+                unescaped.push(inner);
+            }
+            other => unescaped.push(other),
+        }
+    }
+    // Reject `..` components or NUL
+    if unescaped.contains('\0') {
+        return false;
+    }
+    !Path::new(&unescaped)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+}
+
 pub fn build_globset(patterns: &[String]) -> Result<GlobSet, String> {
     let mut builder = GlobSetBuilder::new();
     for pat in patterns {
@@ -200,16 +250,35 @@ fn walk_dir(
     for entry in entries {
         let path = entry.path();
         let rel_path = path.strip_prefix(root).unwrap_or(&path);
-        let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+        let Some(rel_raw) = rel_path.to_str() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "non-UTF-8 path in workspace cannot be hashed unambiguously: {:?}",
+                    rel_path.as_os_str()
+                ),
+            ));
+        };
+        let rel_str = rel_raw.replace('\\', "/");
 
         if ignores.is_match(&rel_str) {
             continue;
         }
 
         let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
+        let ft = meta.file_type();
+        if ft.is_symlink() {
             let target = fs::read_link(&path)?;
-            let target_str = target.to_string_lossy();
+            let Some(target_str) = target.to_str() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "non-UTF-8 symlink target at '{}': {:?}",
+                        rel_str,
+                        target.as_os_str()
+                    ),
+                ));
+            };
             let hash = sha256_bytes(target_str.as_bytes());
             out.insert(
                 rel_str,
@@ -220,9 +289,22 @@ fn walk_dir(
                     executable: false,
                 },
             );
-        } else if meta.is_dir() {
+        } else if ft.is_dir() {
+            let before_len = out.len();
             walk_dir(root, &path, ignores, out)?;
-        } else if meta.is_file() {
+            // Record empty directories so creating/deleting them is visible in Merkle diff & globs
+            if out.len() == before_len {
+                out.insert(
+                    rel_str,
+                    FileEntry {
+                        kind: "D".to_string(),
+                        sha256: sha256_bytes(b"dir"),
+                        bytes: 0,
+                        executable: false,
+                    },
+                );
+            }
+        } else if ft.is_file() {
             let hash = sha256_file(&path)?;
             let mode = meta.permissions().mode();
             out.insert(
@@ -232,6 +314,29 @@ fn walk_dir(
                     sha256: hash,
                     bytes: meta.len(),
                     executable: (mode & 0o111) != 0,
+                },
+            );
+        } else {
+            // Hash special file types (FIFO, Unix socket, char/block device) WITHOUT opening them
+            let kind = if ft.is_fifo() {
+                "P"
+            } else if ft.is_socket() {
+                "S"
+            } else if ft.is_char_device() {
+                "C"
+            } else if ft.is_block_device() {
+                "B"
+            } else {
+                "?"
+            };
+            let desc = format!("special:{}:{:o}", kind, meta.permissions().mode());
+            out.insert(
+                rel_str,
+                FileEntry {
+                    kind: kind.to_string(),
+                    sha256: sha256_bytes(desc.as_bytes()),
+                    bytes: 0,
+                    executable: false,
                 },
             );
         }
@@ -286,7 +391,7 @@ pub fn diff_snapshots(before: &TreeSnapshot, after: &TreeSnapshot) -> TreeDiff {
     for (path, after_entry) in &after.files {
         match before.files.get(path) {
             None => {
-                total_changed_bytes = total_changed_bytes.saturating_add(after_entry.bytes);
+                total_changed_bytes = total_changed_bytes.saturating_add(after_entry.bytes.max(1));
                 added.push(AddedOrDeletedFile {
                     path: path.clone(),
                     sha256: after_entry.sha256.clone(),
@@ -311,7 +416,7 @@ pub fn diff_snapshots(before: &TreeSnapshot, after: &TreeSnapshot) -> TreeDiff {
 
     for (path, before_entry) in &before.files {
         if !after.files.contains_key(path) {
-            total_changed_bytes = total_changed_bytes.saturating_add(before_entry.bytes);
+            total_changed_bytes = total_changed_bytes.saturating_add(before_entry.bytes.max(1));
             deleted.push(AddedOrDeletedFile {
                 path: path.clone(),
                 sha256: before_entry.sha256.clone(),

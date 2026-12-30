@@ -18,6 +18,18 @@ fi
 if [ "$VERSION" = "latest" ]; then
     BASE_URL="https://github.com/${REPO}/releases/latest/download"
 else
+    case "$VERSION" in
+        v[0-9]*.[0-9]*.[0-9]*)
+            if ! printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+                echo "error: invalid RECEIPTGATE_VERSION '${VERSION}' (expected 'latest' or semver tag like 'v0.2.4')." >&2
+                exit 1
+            fi
+            ;;
+        *)
+            echo "error: invalid RECEIPTGATE_VERSION '${VERSION}' (expected 'latest' or semver tag like 'v0.2.4')." >&2
+            exit 1
+            ;;
+    esac
     BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
 
@@ -29,7 +41,16 @@ curl -fsSL "${BASE_URL}/receiptgate-linux-x86_64" -o "${TMP_DIR}/receiptgate-lin
 curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
 echo "Verifying SHA-256 checksum..."
-(cd "$TMP_DIR" && grep "receiptgate-linux-x86_64" SHA256SUMS.txt | sha256sum -c -)
+(
+    cd "$TMP_DIR"
+    SUM_LINE="$(awk '$2 == "receiptgate-linux-x86_64" || $2 == "*receiptgate-linux-x86_64"' SHA256SUMS.txt)"
+    SUM_COUNT="$(printf '%s\n' "$SUM_LINE" | awk 'NF {c++} END {print c+0}')"
+    if [ "$SUM_COUNT" -ne 1 ]; then
+        echo "error: expected exactly 1 checksum line for receiptgate-linux-x86_64, found ${SUM_COUNT}" >&2
+        exit 1
+    fi
+    printf '%s\n' "$SUM_LINE" | sha256sum -c -
+)
 
 mkdir -p "$INSTALL_DIR"
 install -m 0755 "${TMP_DIR}/receiptgate-linux-x86_64" "${INSTALL_DIR}/receiptgate"

@@ -7,7 +7,8 @@ use crate::elf::ElfReport;
 use crate::isolate::SandboxInfo;
 use crate::runner::ExecOutcome;
 use crate::snapshot::{
-    TreeDiff, TreeSnapshot, compute_diff_sha256, safe_workspace_existing_file, snapshot_workspace,
+    TreeDiff, TreeSnapshot, build_globset, compute_diff_sha256, is_escaped_literal_glob,
+    safe_workspace_existing_file, snapshot_workspace,
 };
 use crate::trace::{SyscallAudit, compute_audit_sha256};
 use ed25519_dalek::SigningKey;
@@ -161,6 +162,7 @@ pub fn verify_receipt(
     pubkey_path: Option<&Path>,
     contract_path: Option<&Path>,
     expected_contract_sha256: Option<(&str, &str)>, // (label, sha256)
+    expected_contract: Option<&Contract>,
     check_workspace: Option<&Path>,
     allow_fail_verdict: bool,
 ) -> Result<Vec<String>, Vec<String>> {
@@ -372,6 +374,63 @@ pub fn verify_receipt(
         }
     }
 
+    // 4c. When a contract/preset is pinned, verify receipt ignore_globs cannot smuggle wildcards
+    //     or hide protected paths (only <= 3 literal escaped output paths may be added by `run`).
+    if let Some(exp_contract) = expected_contract {
+        let base_ignores = exp_contract.effective_ignore_globs();
+        let mut missing_base = false;
+        for req_ign in &base_ignores {
+            if !p.ignore_globs.contains(req_ign) {
+                missing_base = true;
+                break;
+            }
+        }
+        if missing_base {
+            errors.push("receipt ignore_globs does not include all contract ignore_globs".into());
+        }
+        let extra: Vec<&String> = p
+            .ignore_globs
+            .iter()
+            .filter(|g| !base_ignores.contains(g))
+            .collect();
+        if extra.len() > 3 {
+            errors.push(format!(
+                "receipt ignore_globs contains {} unexpected entries beyond contract ignores (max 3 output files)",
+                extra.len()
+            ));
+        } else {
+            let deny_set = build_globset(&exp_contract.ensures.deny_write_globs).ok();
+            for g in &extra {
+                if !is_escaped_literal_glob(g) {
+                    errors.push(format!(
+                        "receipt ignore_globs contains non-literal/wildcard entry '{}' not in pinned contract",
+                        g
+                    ));
+                } else if let Some(ref ds) = deny_set {
+                    // Unescape to check whether it tries to hide a deny_write_globs target
+                    let mut unesc = String::new();
+                    let mut it = g.chars();
+                    while let Some(c) = it.next() {
+                        if c == '[' {
+                            if let Some(inner) = it.next() {
+                                unesc.push(inner);
+                                let _ = it.next();
+                            }
+                        } else {
+                            unesc.push(c);
+                        }
+                    }
+                    if ds.is_match(&unesc) {
+                        errors.push(format!(
+                            "receipt ignore_globs entry '{}' attempts to hide a deny_write_globs path",
+                            unesc
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     // 5. Optional live workspace + artifact drift check
     if let Some(ws) = check_workspace {
         match snapshot_workspace(ws, &p.ignore_globs) {
@@ -390,6 +449,13 @@ pub fn verify_receipt(
         }
 
         for art in &p.artifacts {
+            if art.exists && art.sha256.is_none() {
+                errors.push(format!(
+                    "artifact '{}' existed during run but has missing sha256 (unreadable)",
+                    art.path
+                ));
+                continue;
+            }
             if let Some(ref expected_hash) = art.sha256 {
                 match safe_workspace_existing_file(ws, &art.path) {
                     Ok(full) => match sha256_file(&full) {
@@ -582,7 +648,7 @@ pub fn render_markdown_summary(env: &ReceiptEnvelope) -> String {
 }
 
 /// Renders a compact, copy-pasteable PR Proof Block with collapsible gate details.
-pub fn render_pr_comment(env: &ReceiptEnvelope) -> String {
+pub fn render_pr_comment(env: &ReceiptEnvelope, comment_id: Option<&str>) -> String {
     let p = &env.payload;
     let ru = &p.execution.rusage;
     let passed = p.checks.iter().filter(|c| c.passed).count();
@@ -590,7 +656,12 @@ pub fn render_pr_comment(env: &ReceiptEnvelope) -> String {
     let badge = if p.verdict == "PASS" { "PASS" } else { "FAIL" };
 
     let mut out = String::new();
-    out.push_str("<!-- receiptgate-pr-proof -->\n");
+    match comment_id {
+        Some(id) if !id.is_empty() => {
+            out.push_str(&format!("<!-- receiptgate-pr-proof:{} -->\n", id));
+        }
+        _ => out.push_str("<!-- receiptgate-pr-proof -->\n"),
+    }
     out.push_str(&format!(
         "### ReceiptGate Proof: **{}** (`{}/{}` gates)\n\n",
         badge, passed, total
@@ -673,7 +744,7 @@ pub fn render_pr_comment(env: &ReceiptEnvelope) -> String {
     out
 }
 
-pub fn diff_receipts(a: &ReceiptEnvelope, b: &ReceiptEnvelope) -> String {
+pub fn diff_receipts(a: &ReceiptEnvelope, b: &ReceiptEnvelope) -> (String, bool) {
     let pa = &a.payload;
     let pb = &b.payload;
     let ra = &pa.execution.rusage;
@@ -687,27 +758,32 @@ pub fn diff_receipts(a: &ReceiptEnvelope, b: &ReceiptEnvelope) -> String {
         format!("{:+.1}%", delta)
     };
 
-    let integrity_tag = |env: &ReceiptEnvelope| -> &'static str {
-        match verify_receipt(env, None, None, None, None, true) {
-            Ok(_) => "INTACT",
-            Err(_) => "TAMPERED!",
+    let a_intact = verify_receipt(a, None, None, None, None, None, true).is_ok();
+    let b_intact = verify_receipt(b, None, None, None, None, None, true).is_ok();
+    let integrity_tag = |ok: bool| -> &'static str { if ok { "INTACT" } else { "TAMPERED!" } };
+    let signer_tag = |env: &ReceiptEnvelope| -> String {
+        match &env.attestation {
+            Some(att) => format!("signed:{}", short_hex(&att.public_key_hex, 12)),
+            None => "unsigned".to_string(),
         }
     };
 
     let mut out = String::new();
     out.push_str("=== ReceiptGate Differential Comparison (A -> B) ===\n");
     out.push_str(&format!(
-        "A: {} [{}|{}] ({})\n",
+        "A: {} [{}|{}|{}] ({})\n",
         pa.contract_name,
         pa.verdict,
-        integrity_tag(a),
+        integrity_tag(a_intact),
+        signer_tag(a),
         short_hex(&a.receipt_sha256, 16)
     ));
     out.push_str(&format!(
-        "B: {} [{}|{}] ({})\n",
+        "B: {} [{}|{}|{}] ({})\n",
         pb.contract_name,
         pb.verdict,
-        integrity_tag(b),
+        integrity_tag(b_intact),
+        signer_tag(b),
         short_hex(&b.receipt_sha256, 16)
     ));
     out.push_str(&format!("Cmd A: {}\n", pa.execution.argv.join(" ")));
@@ -737,15 +813,18 @@ pub fn diff_receipts(a: &ReceiptEnvelope, b: &ReceiptEnvelope) -> String {
         rb.sys_ms,
         pct(ra.sys_ms, rb.sys_ms)
     ));
+    let stdout_status = if pa.execution.stdout.truncated || pb.execution.stdout.truncated {
+        "TRUNCATED (cannot guarantee equality)"
+    } else if pa.execution.stdout.sha256 == pb.execution.stdout.sha256 {
+        "IDENTICAL"
+    } else {
+        "DIFFERENT"
+    };
     out.push_str(&format!(
         "Stdout Digest : {} -> {} ({})\n",
         short_hex(&pa.execution.stdout.sha256, 16),
         short_hex(&pb.execution.stdout.sha256, 16),
-        if pa.execution.stdout.sha256 == pb.execution.stdout.sha256 {
-            "IDENTICAL"
-        } else {
-            "DIFFERENT"
-        }
+        stdout_status
     ));
     out.push_str(&format!(
         "Files Touched : +{} ~{} -{}  ->  +{} ~{} -{}\n",
@@ -756,5 +835,5 @@ pub fn diff_receipts(a: &ReceiptEnvelope, b: &ReceiptEnvelope) -> String {
         pb.tree_diff.modified.len(),
         pb.tree_diff.deleted.len(),
     ));
-    out
+    (out, a_intact && b_intact)
 }

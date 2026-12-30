@@ -88,6 +88,7 @@ SUBCOMMANDS:
           --out <path>          Output JSON receipt path (default: run.receipt.json)
           --summary-md <path>   Optional 1-page Markdown release receipt path
           --pr-comment <path>   Optional compact collapsible GitHub PR Proof Block Markdown path
+          --comment-id <id>     Optional PR comment marker ID ([A-Za-z0-9._-]+, max 64 chars)
           --sign-key <path>     Ed25519 secret key to sign the receipt
           --isolate             Run inside air-gapped Linux namespaces (bwrap: ro mounts, unshare-net, clearenv)
           --trace               Enable kernel syscall audit (default tracer: native ptrace on Linux x86_64)
@@ -210,7 +211,9 @@ fn cmd_keygen(args: &[String]) -> Result<u8, String> {
     let priv_path = out_dir.join(format!("{}.priv", name));
     let pub_path = out_dir.join(format!("{}.pub", name));
 
-    if (priv_path.exists() || pub_path.exists()) && !force {
+    if (fs::symlink_metadata(&priv_path).is_ok() || fs::symlink_metadata(&pub_path).is_ok())
+        && !force
+    {
         return Err(format!(
             "keypair already exists in {} (pass --force to overwrite)",
             out_dir.display()
@@ -224,7 +227,7 @@ fn cmd_keygen(args: &[String]) -> Result<u8, String> {
     let (secret_text, public_text) =
         generate_keypair().map_err(|e| format!("failed to generate Ed25519 keypair: {}", e))?;
 
-    // Create secret key file atomically with mode 0600 (no world-readable TOCTOU window)
+    // Create secret key file atomically with mode 0600 (no world-readable TOCTOU or symlink follow)
     let mut priv_file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -235,7 +238,15 @@ fn cmd_keygen(args: &[String]) -> Result<u8, String> {
         .write_all(secret_text.as_bytes())
         .map_err(|e| format!("failed to write {}: {}", priv_path.display(), e))?;
 
-    fs::write(&pub_path, &public_text)
+    // Create public key file atomically with O_CREAT|O_EXCL so it can never follow a symlink
+    let mut pub_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&pub_path)
+        .map_err(|e| format!("failed to create {}: {}", pub_path.display(), e))?;
+    pub_file
+        .write_all(public_text.as_bytes())
         .map_err(|e| format!("failed to write {}: {}", pub_path.display(), e))?;
 
     println!("Generated Ed25519 keypair:");
@@ -264,6 +275,7 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
     let mut out_path = PathBuf::from("run.receipt.json");
     let mut summary_md_path: Option<PathBuf> = None;
     let mut pr_comment_path: Option<PathBuf> = None;
+    let mut comment_id: Option<String> = None;
     let mut sign_key_path: Option<PathBuf> = None;
     let mut force_isolate = false;
     let mut force_trace = false;
@@ -311,6 +323,25 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
                 pr_comment_path = Some(PathBuf::from(
                     args.get(i).ok_or("--pr-comment requires a path")?,
                 ));
+            }
+            "--comment-id" => {
+                i += 1;
+                let id = args
+                    .get(i)
+                    .ok_or("--comment-id requires an identifier")?
+                    .clone();
+                if id.is_empty()
+                    || id.len() > 64
+                    || !id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                {
+                    return Err(format!(
+                        "invalid --comment-id '{}': must be 1..64 chars of [A-Za-z0-9._-]",
+                        id
+                    ));
+                }
+                comment_id = Some(id);
             }
             "--sign-key" => {
                 i += 1;
@@ -370,7 +401,9 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
 
     // Exclude receipt/summary output files that reside inside workspace so writing them
     // after post_snapshot never triggers false workspace drift during `verify --check-workspace`.
+    // Escape glob metacharacters so `--out '*.toml'` can never widen ignore_globs!
     let cwd_now = env::current_dir().unwrap_or_else(|_| workspace.clone());
+    let base_ignore_set = snapshot::build_globset(&contract.effective_ignore_globs())?;
     for opt_out in [
         Some(&out_path),
         summary_md_path.as_ref(),
@@ -386,9 +419,18 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
         };
         let norm = PathBuf::from(trace::normalize_lexical(&abs));
         if let Ok(rel) = norm.strip_prefix(&workspace) {
-            let rel_s = rel.to_string_lossy().replace('\\', "/");
-            if !rel_s.is_empty() && !contract.ignore_globs.contains(&rel_s) {
-                contract.ignore_globs.push(rel_s);
+            let Some(rel_raw) = rel.to_str() else {
+                return Err(format!(
+                    "non-UTF-8 output path inside workspace is unsupported: {}",
+                    opt_out.display()
+                ));
+            };
+            let rel_s = rel_raw.replace('\\', "/");
+            if !rel_s.is_empty() && !base_ignore_set.is_match(&rel_s) {
+                let escaped = snapshot::escape_glob_literal(&rel_s);
+                if !contract.ignore_globs.contains(&escaped) {
+                    contract.ignore_globs.push(escaped);
+                }
             }
         }
     }
@@ -579,7 +621,7 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create directory {}: {}", parent.display(), e))?;
         }
-        let pr_md = render_pr_comment(&receipt);
+        let pr_md = render_pr_comment(&receipt, comment_id.as_deref());
         fs::write(&pr_path, pr_md)
             .map_err(|e| format!("failed to write {}: {}", pr_path.display(), e))?;
     }
@@ -645,13 +687,16 @@ fn cmd_verify(args: &[String]) -> Result<u8, String> {
         return Err("cannot specify both --contract and --preset for verify".into());
     }
 
-    let preset_pin: Option<(String, String)> = match preset_name {
-        Some(ref name) => {
-            let raw = preset_contract_toml(name)?;
-            Some((name.clone(), crypto::sha256_bytes(raw.as_bytes())))
-        }
-        None => None,
-    };
+    let (preset_pin, loaded_contract): (Option<(String, String)>, Option<Contract>) =
+        if let Some(ref name) = preset_name {
+            let (c, raw) = Contract::load_preset(name)?;
+            (Some((name.clone(), crypto::sha256_bytes(raw.as_bytes()))), Some(c))
+        } else if let Some(ref cp) = contract {
+            let (c, _) = Contract::load(cp)?;
+            (None, Some(c))
+        } else {
+            (None, None)
+        };
 
     let raw = fs::read_to_string(&receipt_path)
         .map_err(|e| format!("failed to read {}: {}", receipt_path.display(), e))?;
@@ -665,6 +710,7 @@ fn cmd_verify(args: &[String]) -> Result<u8, String> {
         preset_pin
             .as_ref()
             .map(|(n, h)| (n.as_str(), h.as_str())),
+        loaded_contract.as_ref(),
         check_workspace.as_deref(),
         allow_fail,
     ) {
@@ -761,12 +807,18 @@ fn cmd_replay(args: &[String]) -> Result<u8, String> {
         None => None,
     };
 
+    let loaded_contract_opt: Option<Contract> = match (&contract_path, &preset_loaded) {
+        (Some(cp), _) => Some(Contract::load(cp)?.0),
+        (None, Some((_, c, _))) => Some(c.clone()),
+        (None, None) => None,
+    };
+
     let raw = fs::read_to_string(&receipt_path)
         .map_err(|e| format!("failed to read {}: {}", receipt_path.display(), e))?;
     let orig: ReceiptEnvelope = serde_json::from_str(&raw)
         .map_err(|e| format!("invalid receipt JSON {}: {}", receipt_path.display(), e))?;
 
-    // 1. Verify receipt authenticity & contract/preset pinning BEFORE executing anything
+    // 1. Verify receipt authenticity, contract/preset pinning, & ignore_globs BEFORE executing anything
     if let Err(errs) = verify_receipt(
         &orig,
         pubkey.as_deref(),
@@ -774,6 +826,7 @@ fn cmd_replay(args: &[String]) -> Result<u8, String> {
         preset_loaded
             .as_ref()
             .map(|(n, _, h)| (n.as_str(), h.as_str())),
+        loaded_contract_opt.as_ref(),
         None,
         false,
     ) {
@@ -803,7 +856,7 @@ fn cmd_replay(args: &[String]) -> Result<u8, String> {
             eprintln!("REPLAY ABORTED: {} (pass --allow-pre-drift to override)", msg);
             return Ok(2);
         }
-        mismatches.push(msg);
+        matches.push(format!("WARNING (allowed via --allow-pre-drift): {}", msg));
     } else {
         matches.push(format!(
             "pre_tree_sha256 matched ({})",
@@ -811,11 +864,7 @@ fn cmd_replay(args: &[String]) -> Result<u8, String> {
         ));
     }
 
-    let loaded_contract = match (&contract_path, preset_loaded) {
-        (Some(cp), _) => Some(Contract::load(cp)?.0),
-        (None, Some((_, c, _))) => Some(c),
-        (None, None) => None,
-    };
+    let loaded_contract = loaded_contract_opt;
 
     // 3. Re-execute command preserving exact recorded SandboxSpec (including mask_files & ro_binds!)
     let use_isolate = force_isolate || p.sandbox.is_some();
@@ -893,6 +942,13 @@ fn cmd_replay(args: &[String]) -> Result<u8, String> {
     }
 
     for art in &p.artifacts {
+        if art.exists && art.sha256.is_none() {
+            mismatches.push(format!(
+                "artifact '{}' existed in original receipt but has missing sha256",
+                art.path
+            ));
+            continue;
+        }
         if let Some(ref orig_h) = art.sha256 {
             match snapshot::safe_workspace_existing_file(&workspace, &art.path)
                 .and_then(|fp| crypto::sha256_file(&fp).map_err(|e| e.to_string()))
@@ -930,11 +986,22 @@ fn cmd_replay(args: &[String]) -> Result<u8, String> {
 
     if let Some(ref contract) = loaded_contract {
         let (replay_oracles, _) = run_oracles(contract, &workspace)?;
+        for ro in &replay_oracles {
+            if !p.oracles.iter().any(|orig_o| orig_o.name == ro.name) {
+                mismatches.push(format!(
+                    "contract oracle '{}' missing from original receipt",
+                    ro.name
+                ));
+            }
+        }
         for orig_o in &p.oracles {
             match replay_oracles.iter().find(|ro| ro.name == orig_o.name) {
                 Some(ro) => {
                     let stdout_required = strict_oracle_stdout || orig_o.matched_oracle.is_some();
-                    let stdout_same = ro.outcome.stdout.sha256 == orig_o.outcome.stdout.sha256;
+                    let stdout_truncated =
+                        ro.outcome.stdout.truncated || orig_o.outcome.stdout.truncated;
+                    let stdout_same = !stdout_truncated
+                        && ro.outcome.stdout.sha256 == orig_o.outcome.stdout.sha256;
                     let status_same = ro.passed == orig_o.passed
                         && ro.outcome.exit_code == orig_o.outcome.exit_code
                         && ro.outcome.signal == orig_o.outcome.signal
@@ -944,16 +1011,24 @@ fn cmd_replay(args: &[String]) -> Result<u8, String> {
                             "oracle '{}' reproduced (passed={}, stdout={})",
                             orig_o.name,
                             ro.passed,
-                            if stdout_same { "identical" } else { "non-deterministic" }
+                            if stdout_truncated {
+                                "truncated"
+                            } else if stdout_same {
+                                "identical"
+                            } else {
+                                "non-deterministic"
+                            }
                         ));
                     } else {
                         mismatches.push(format!(
-                            "oracle '{}' diverged (passed: {}->{}, exit: {:?}->{:?}, stdout: {}->{})",
+                            "oracle '{}' diverged (passed: {}->{}, exit: {:?}->{:?}, truncated: {}->{}, stdout: {}->{})",
                             orig_o.name,
                             orig_o.passed,
                             ro.passed,
                             orig_o.outcome.exit_code,
                             ro.outcome.exit_code,
+                            orig_o.outcome.stdout.truncated,
+                            ro.outcome.stdout.truncated,
                             short_hex(&orig_o.outcome.stdout.sha256, 12),
                             short_hex(&ro.outcome.stdout.sha256, 12)
                         ));
@@ -1011,8 +1086,9 @@ fn cmd_diff(args: &[String]) -> Result<u8, String> {
     };
     let a = load(&args[0])?;
     let b = load(&args[1])?;
-    print!("{}", diff_receipts(&a, &b));
-    Ok(0)
+    let (report, both_intact) = diff_receipts(&a, &b);
+    print!("{}", report);
+    if both_intact { Ok(0) } else { Ok(2) }
 }
 
 fn print_terminal_summary(env: &ReceiptEnvelope, out_path: &Path) {
@@ -1111,6 +1187,9 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::path::Path;
+    use std::sync::Mutex;
+
+    static CHILD_PROC_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_ed25519_domain_separated_roundtrip_and_tamper() {
@@ -1237,17 +1316,18 @@ mod tests {
         .unwrap();
 
         // Default verify must fail closed on verdict=FAIL
-        assert!(verify_receipt(&env, None, None, None, None, false).is_err());
+        assert!(verify_receipt(&env, None, None, None, None, None, false).is_err());
         // Explicit --allow-fail accepts authentic FAIL receipt
-        assert!(verify_receipt(&env, None, None, None, None, true).is_ok());
+        assert!(verify_receipt(&env, None, None, None, None, None, true).is_ok());
 
         // Short UTF-8 hash tampering must return Err, NOT panic
         let mut malformed = env.clone();
         malformed.receipt_sha256 = "🔥🔥".into();
-        assert!(verify_receipt(&malformed, None, None, None, None, true).is_err());
+        assert!(verify_receipt(&malformed, None, None, None, None, None, true).is_err());
         // Formatting summary/diff on short UTF-8 hashes must also not panic
         let _ = render_markdown_summary(&malformed);
-        let _ = diff_receipts(&malformed, &env);
+        let (_, intact) = diff_receipts(&malformed, &env);
+        assert!(!intact);
     }
 
     #[test]
@@ -1365,6 +1445,7 @@ required_files = ["../../etc/passwd"]
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn test_native_ptrace_catches_dangling_symlink_escape() {
+        let _guard = CHILD_PROC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::os::unix::fs::symlink;
         let base = std::env::temp_dir().join(format!("rg-pt-ut-{}", random_hex(6).unwrap()));
         let ws = base.join("ws");
@@ -1437,8 +1518,8 @@ required_files = ["../../etc/passwd"]
             None,
         )
         .unwrap();
-        let pr = render_pr_comment(&env);
-        assert!(pr.contains("<!-- receiptgate-pr-proof -->"));
+        let pr = render_pr_comment(&env, Some("unit-test"));
+        assert!(pr.contains("<!-- receiptgate-pr-proof:unit-test -->"));
         assert!(pr.contains("Verified by <a href=\"https://github.com/jawojcikad/receiptgate\">"));
         assert!(pr.contains("line1 line2\\|pipe"));
     }
@@ -1498,7 +1579,7 @@ match_stdout_of = "nonexistent"
         assert_eq!(env.payload.verdict, "FAIL");
         // Even if someone tampers verdict to PASS, verify must reject it!
         env.payload.verdict = "PASS".into();
-        assert!(verify_receipt(&env, None, None, None, None, true).is_err());
+        assert!(verify_receipt(&env, None, None, None, None, None, true).is_err());
     }
 
     #[test]
@@ -1516,8 +1597,8 @@ match_stdout_of = "nonexistent"
 
     #[test]
     fn test_elf_extended_shnum_catches_symtab() {
-        // ELF64 with e_shnum = 0, Shdr[0].sh_size = 2, Shdr[1].sh_type = SHT_SYMTAB (2)
-        let mut buf = vec![0u8; 64 + 64 * 2];
+        // ELF64 with e_shnum = 0, Shdr[0].sh_size = 3, Shdr[1] = SHT_SYMTAB (2), Shdr[2] = SHT_STRTAB (3)
+        let mut buf = vec![0u8; 64 + 64 * 3 + 16];
         buf[0..4].copy_from_slice(b"\x7fELF");
         buf[4] = 2;
         buf[5] = 1;
@@ -1526,12 +1607,132 @@ match_stdout_of = "nonexistent"
         buf[40..48].copy_from_slice(&64u64.to_le_bytes()); // e_shoff = 64
         buf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize = 64
         buf[60..62].copy_from_slice(&0u16.to_le_bytes()); // e_shnum = 0 (extended!)
-        // Shdr[0].sh_size (at offset 64 + 32) = 2
-        buf[96..104].copy_from_slice(&2u64.to_le_bytes());
+        buf[62..64].copy_from_slice(&2u16.to_le_bytes()); // e_shstrndx = 2
+        // Shdr[0].sh_size (at offset 64 + 32) = 3
+        buf[96..104].copy_from_slice(&3u64.to_le_bytes());
         // Shdr[1].sh_type (at offset 128 + 4) = SHT_SYMTAB (2)
         buf[132..136].copy_from_slice(&2u32.to_le_bytes());
+        // Shdr[2]: SHT_STRTAB (3) at offset 192, pointing to string table at 256 (len 16)
+        let sh2 = 64 + 64 * 2;
+        buf[sh2 + 4..sh2 + 8].copy_from_slice(&3u32.to_le_bytes());
+        buf[sh2 + 24..sh2 + 32].copy_from_slice(&256u64.to_le_bytes());
+        buf[sh2 + 32..sh2 + 40].copy_from_slice(&16u64.to_le_bytes());
 
         let rep = elf::inspect_elf64_bytes("ext.elf", &buf).unwrap();
         assert!(!rep.is_stripped, "extended e_shnum=0 SHT_SYMTAB must be detected!");
+
+        // Corrupted e_shstrndx = 0 when e_shnum > 1 must fail closed (cannot verify .debug* sections)
+        buf[62..64].copy_from_slice(&0u16.to_le_bytes());
+        assert!(elf::inspect_elf64_bytes("bad-shstr.elf", &buf).is_err());
+    }
+
+    #[test]
+    fn test_ed25519_rejects_weak_small_order_pubkey() {
+        // Identity / low-order Edwards point 0x0100..00 with trivial all-zero R/S signature
+        let weak_pk = format!("01{}", "00".repeat(31));
+        let trivial_sig = "00".repeat(64);
+        assert!(crypto::verify_receipt_signature(&weak_pk, &trivial_sig, "anything").is_err());
+    }
+
+    #[test]
+    fn test_escape_glob_literal_and_is_escaped_literal() {
+        let esc = snapshot::escape_glob_literal("out/*.toml[1]?{a}");
+        assert!(snapshot::is_escaped_literal_glob(&esc));
+        let gs = snapshot::build_globset(&[esc]).unwrap();
+        assert!(gs.is_match("out/*.toml[1]?{a}"));
+        assert!(!gs.is_match("out/receiptgate.toml"));
+
+        assert!(!snapshot::is_escaped_literal_glob("**"));
+        assert!(!snapshot::is_escaped_literal_glob("*.rs"));
+        assert!(!snapshot::is_escaped_literal_glob("[a-z].txt"));
+        assert!(!snapshot::is_escaped_literal_glob("../escape"));
+    }
+
+    #[test]
+    fn test_elf64_overlapping_pt_load_dt_audit_and_pn_xnum() {
+        // 1. Overlapping PT_LOAD must fail closed
+        let mut buf = vec![0u8; 64 + 56 * 2];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2;
+        buf[5] = 1;
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&2u16.to_le_bytes());
+        for idx in 0..2 {
+            let p = 64 + idx * 56;
+            buf[p..p + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            buf[p + 16..p + 24].copy_from_slice(&0x1000u64.to_le_bytes()); // same vaddr!
+            buf[p + 32..p + 40].copy_from_slice(&64u64.to_le_bytes());
+            buf[p + 40..p + 48].copy_from_slice(&4096u64.to_le_bytes());
+        }
+        assert!(elf::inspect_elf64_bytes("overlap.elf", &buf).is_err());
+
+        // 2. PN_XNUM (e_phnum == 0xffff) resolves real phnum from Shdr[0].sh_info
+        let mut pn = vec![0u8; 64 + 56 + 64];
+        pn[0..4].copy_from_slice(b"\x7fELF");
+        pn[4] = 2;
+        pn[5] = 1;
+        pn[16..18].copy_from_slice(&2u16.to_le_bytes());
+        pn[18..20].copy_from_slice(&62u16.to_le_bytes());
+        pn[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff = 64
+        pn[40..48].copy_from_slice(&(64u64 + 56).to_le_bytes()); // e_shoff = 120
+        pn[54..56].copy_from_slice(&56u16.to_le_bytes());
+        pn[56..58].copy_from_slice(&0xffffu16.to_le_bytes()); // PN_XNUM
+        pn[58..60].copy_from_slice(&64u16.to_le_bytes());
+        pn[60..62].copy_from_slice(&1u16.to_le_bytes()); // e_shnum = 1
+        // Phdr 0: PT_LOAD
+        pn[64..68].copy_from_slice(&1u32.to_le_bytes());
+        pn[64 + 4..64 + 8].copy_from_slice(&5u32.to_le_bytes()); // R|X
+        pn[64 + 32..64 + 40].copy_from_slice(&64u64.to_le_bytes());
+        pn[64 + 40..64 + 48].copy_from_slice(&4096u64.to_le_bytes());
+        // Shdr[0].sh_info (offset 120 + 44) = 1
+        pn[120 + 44..120 + 48].copy_from_slice(&1u32.to_le_bytes());
+        let rep = elf::inspect_elf64_bytes("pnxnum.elf", &pn).unwrap();
+        assert_eq!(rep.load_memsz_bytes, 4096);
+    }
+
+    #[test]
+    fn test_sha256_file_rejects_fifo_without_hanging() {
+        let base = std::env::temp_dir().join(format!("rg-fifo-ut-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(&base).unwrap();
+        let fifo = base.join("pipe.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+        // Must error immediately (O_NONBLOCK + !is_file()) without hanging
+        assert!(crypto::sha256_file(&fifo).is_err());
+        // Snapshot workspace must also succeed without hanging and record kind="P"
+        let snap = snapshot_workspace(&base, &[]).unwrap();
+        assert_eq!(snap.files.get("pipe.fifo").map(|f| f.kind.as_str()), Some("P"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_failed_non_required_oracle_cannot_match_stdout_of() {
+        let _guard = CHILD_PROC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("rg-ora-ut-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(&base).unwrap();
+        let c: Contract = toml::from_str(
+            r#"
+name = "diff-fail"
+[[oracle]]
+name = "ref"
+cmd = ["sh", "-c", "echo same; exit 1"]
+required = false
+
+[[oracle]]
+name = "cand"
+cmd = ["sh", "-c", "echo same; exit 0"]
+match_stdout_of = "ref"
+"#,
+        )
+        .unwrap();
+        let (results, checks) = run_oracles(&c, &base).unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(!results[1].passed, "cand must FAIL when reference oracle failed!");
+        assert!(!checks[1].passed);
+        let _ = fs::remove_dir_all(&base);
     }
 }

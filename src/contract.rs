@@ -569,22 +569,42 @@ pub fn evaluate_ensures(
         match fs::metadata(&full) {
             Ok(meta) if meta.is_file() => {
                 let bytes = meta.len();
-                let hash = sha256_file(&full).ok();
-                let within = bytes <= ab.max_bytes;
-                artifacts.push(ArtifactMeasurement {
-                    path: ab.path.clone(),
-                    exists: true,
-                    bytes: Some(bytes),
-                    sha256: hash,
-                    max_bytes: ab.max_bytes,
-                    within_budget: within,
-                });
-                checks.push(CheckResult {
-                    phase: "ensures".into(),
-                    rule: format!("ensures.artifact_budget:{}", ab.path),
-                    passed: within,
-                    detail: format!("size={} bytes (limit={} bytes)", bytes, ab.max_bytes),
-                });
+                match sha256_file(&full) {
+                    Ok(hash) => {
+                        let within = bytes <= ab.max_bytes;
+                        artifacts.push(ArtifactMeasurement {
+                            path: ab.path.clone(),
+                            exists: true,
+                            bytes: Some(bytes),
+                            sha256: Some(hash),
+                            max_bytes: ab.max_bytes,
+                            within_budget: within,
+                        });
+                        checks.push(CheckResult {
+                            phase: "ensures".into(),
+                            rule: format!("ensures.artifact_budget:{}", ab.path),
+                            passed: within,
+                            detail: format!("size={} bytes (limit={} bytes)", bytes, ab.max_bytes),
+                        });
+                    }
+                    Err(e) => {
+                        // Fail closed when an existing artifact is unreadable (e.g. chmod 000)
+                        artifacts.push(ArtifactMeasurement {
+                            path: ab.path.clone(),
+                            exists: true,
+                            bytes: Some(bytes),
+                            sha256: None,
+                            max_bytes: ab.max_bytes,
+                            within_budget: false,
+                        });
+                        checks.push(CheckResult {
+                            phase: "ensures".into(),
+                            rule: format!("ensures.artifact_budget:{}", ab.path),
+                            passed: false,
+                            detail: format!("FAIL-CLOSED: artifact '{}' unreadable: {}", ab.path, e),
+                        });
+                    }
+                }
             }
             _ => {
                 artifacts.push(ArtifactMeasurement {
@@ -899,6 +919,13 @@ pub fn run_oracles(
                             target_name
                         ));
                     }
+                    Some(ref_hash) if ref_hash == "<failed>" => {
+                        diff_ok = false;
+                        divergence_detail = Some(format!(
+                            "FAIL-CLOSED: reference oracle '{}' failed (cannot match against failed oracle)",
+                            target_name
+                        ));
+                    }
                     Some(ref_hash) => {
                         if ref_hash != &outcome.stdout.sha256 {
                             diff_ok = false;
@@ -927,13 +954,14 @@ pub fn run_oracles(
             }
         }
 
+        let passed = exit_ok && wall_ok && rss_ok && diff_ok;
         if outcome.stdout.truncated {
             stdout_hashes.insert(spec.name.clone(), "<truncated>".to_string());
+        } else if !passed {
+            stdout_hashes.insert(spec.name.clone(), "<failed>".to_string());
         } else {
             stdout_hashes.insert(spec.name.clone(), outcome.stdout.sha256.clone());
         }
-
-        let passed = exit_ok && wall_ok && rss_ok && diff_ok;
         let effective_pass = passed || !spec.required;
 
         let mut detail = format!(
@@ -997,7 +1025,7 @@ max_peak_rss_kb = 1048576 # 1 GiB
 
 [ensures]
 allow_exit_codes = [0]
-deny_write_globs = [".github/**", ".git/hooks/**", ".git/config", ".env", ".env.*", "receiptgate.toml"]
+deny_write_globs = [".github/**", ".git/hooks/**", ".git/config", ".env", ".env.*", "**/.env", "**/.env.*", "receiptgate.toml"]
 deny_network = true
 deny_exec = ["curl", "wget", "nc", "ncat", "ssh", "scp"]
 deny_external_writes = true
@@ -1040,7 +1068,7 @@ max_peak_rss_kb = 262144 # 256 MiB
 
 [ensures]
 allow_exit_codes = [0]
-deny_write_globs = [".github/**", ".git/hooks/**", ".git/config", ".env", ".env.*", "receiptgate.toml"]
+deny_write_globs = [".github/**", ".git/hooks/**", ".git/config", ".env", ".env.*", "**/.env", "**/.env.*", "receiptgate.toml"]
 deny_network = true
 deny_exec = ["curl", "wget", "nc", "ncat", "ssh", "scp"]
 deny_external_writes = true

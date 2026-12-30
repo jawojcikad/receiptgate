@@ -1,7 +1,8 @@
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 const SECRET_PREFIX: &str = "RECEIPTGATE-ED25519-SECRET-V1:";
@@ -15,7 +16,18 @@ pub fn sha256_bytes(data: &[u8]) -> String {
 }
 
 pub fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+    // Open with O_NONBLOCK and verify regular file so a FIFO/named pipe cannot hang forever
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
@@ -80,7 +92,12 @@ pub fn parse_verifying_key_str(raw: &str) -> Result<VerifyingKey, String> {
     let arr: [u8; 32] = bytes
         .try_into()
         .map_err(|_| "public key must be exactly 32 bytes".to_string())?;
-    VerifyingKey::from_bytes(&arr).map_err(|e| format!("invalid Ed25519 public key: {}", e))
+    let vk =
+        VerifyingKey::from_bytes(&arr).map_err(|e| format!("invalid Ed25519 public key: {}", e))?;
+    if vk.is_weak() {
+        return Err("rejected weak/small-order Ed25519 public key".to_string());
+    }
+    Ok(vk)
 }
 
 pub fn sign_receipt_hash(key: &SigningKey, receipt_sha256: &str) -> (String, String) {
@@ -108,6 +125,6 @@ pub fn verify_receipt_signature(
     let mut msg = Vec::with_capacity(SIGNING_DOMAIN.len() + receipt_sha256.len());
     msg.extend_from_slice(SIGNING_DOMAIN);
     msg.extend_from_slice(receipt_sha256.as_bytes());
-    vk.verify(&msg, &sig)
-        .map_err(|_| "Ed25519 signature verification failed".to_string())
+    vk.verify_strict(&msg, &sig)
+        .map_err(|_| "Ed25519 strict signature verification failed".to_string())
 }
