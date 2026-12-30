@@ -1,20 +1,21 @@
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_x86_64 {
     use crate::runner::{
-        ExecOutcome, ResourceUsage, decode_wait_status, drain_stream, empty_stream_digest,
-        timeval_to_ms,
+        ExecOutcome, LiveStreamState, ResourceUsage, close_inherited_fds_on_exec,
+        decode_wait_status, drain_stream_live, timeval_to_ms,
     };
     use crate::trace::{
-        SyscallAudit, canonicalize_best_effort, compute_audit_sha256, is_external_write_path_opts,
+        SyscallAudit, canonicalize_best_effort, compute_audit_sha256, extract_loader_target,
+        is_dynamic_loader_name, is_external_unix_socket, is_external_write_path_opts,
         normalize_lexical, resolve_against_base,
     };
-    use std::collections::{BTreeSet, HashSet};
+    use std::collections::{BTreeSet, HashMap, HashSet};
     use std::fs;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -22,6 +23,7 @@ mod linux_x86_64 {
     const PTRACE_SYSCALL_INFO_ENTRY: u8 = 1;
     const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
     const AT_FDCWD_I32: i32 = -100;
+    const AF_VSOCK: i32 = 40;
 
     // Linux x86_64 syscall numbers
     const SYS_OPEN: u64 = 2;
@@ -40,16 +42,24 @@ mod linux_x86_64 {
     const SYS_UNLINK: u64 = 87;
     const SYS_SYMLINK: u64 = 88;
     const SYS_CHMOD: u64 = 90;
+    const SYS_FCHMOD: u64 = 91;
     const SYS_CHOWN: u64 = 92;
+    const SYS_FCHOWN: u64 = 93;
     const SYS_LCHOWN: u64 = 94;
+    const SYS_UTIME: u64 = 132;
     const SYS_MKNOD: u64 = 133;
     const SYS_SETXATTR: u64 = 188;
     const SYS_LSETXATTR: u64 = 189;
+    const SYS_FSETXATTR: u64 = 190;
     const SYS_REMOVEXATTR: u64 = 197;
+    const SYS_LREMOVEXATTR: u64 = 198;
+    const SYS_FREMOVEXATTR: u64 = 199;
+    const SYS_UTIMES: u64 = 235;
     const SYS_OPENAT: u64 = 257;
     const SYS_MKDIRAT: u64 = 258;
     const SYS_MKNODAT: u64 = 259;
     const SYS_FCHOWNAT: u64 = 260;
+    const SYS_FUTIMESAT: u64 = 261;
     const SYS_UNLINKAT: u64 = 263;
     const SYS_RENAMEAT: u64 = 264;
     const SYS_LINKAT: u64 = 265;
@@ -103,6 +113,7 @@ mod linux_x86_64 {
                 if libc::setpgid(0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                close_inherited_fds_on_exec();
                 if libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -119,14 +130,24 @@ mod linux_x86_64 {
         let child_stdout = child.stdout.take().expect("stdout piped");
         let child_stderr = child.stderr.take().expect("stderr piped");
 
+        let out_state = Arc::new(Mutex::new(LiveStreamState::new()));
+        let err_state = Arc::new(Mutex::new(LiveStreamState::new()));
         let (out_tx, out_rx) = mpsc::channel();
         let (err_tx, err_rx) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = out_tx.send(drain_stream(child_stdout, stream_to_terminal, false));
-        });
-        thread::spawn(move || {
-            let _ = err_tx.send(drain_stream(child_stderr, stream_to_terminal, true));
-        });
+        {
+            let st = Arc::clone(&out_state);
+            thread::spawn(move || {
+                let d = drain_stream_live(child_stdout, stream_to_terminal, false, &st);
+                let _ = out_tx.send(d);
+            });
+        }
+        {
+            let st = Arc::clone(&err_state);
+            thread::spawn(move || {
+                let d = drain_stream_live(child_stderr, stream_to_terminal, true, &st);
+                let _ = err_tx.send(d);
+            });
+        }
 
         // Wait for root child's initial post-exec SIGTRAP from PTRACE_TRACEME
         let mut status: libc::c_int = 0;
@@ -155,7 +176,7 @@ mod linux_x86_64 {
             let root_exe = fs::read_link(format!("/proc/{}/exe", root_pid))
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| argv[0].clone());
-            record_exec_with_loader(&root_exe, argv.get(1).map(String::as_str), &mut execs);
+            record_exec_with_loader(&root_exe, argv, &canonical_root, &mut execs);
         }
 
         let opts = libc::PTRACE_O_TRACESYSGOOD
@@ -178,10 +199,12 @@ mod linux_x86_64 {
         }
 
         let mut known_tids: HashSet<libc::pid_t> = HashSet::new();
+        let mut initial_stop_seen: HashSet<libc::pid_t> = HashSet::new();
+        let mut parent_of: HashMap<libc::pid_t, libc::pid_t> = HashMap::new();
+        let mut exited_tids: HashSet<libc::pid_t> = HashSet::new();
         known_tids.insert(root_pid);
+        initial_stop_seen.insert(root_pid);
 
-        // Under --isolate, bwrap is strictly root_pid (never matched by target basename!).
-        // Auditing activates as soon as any descendant tid != root_pid performs execve/execveat.
         let mut active_audit = !skip_bwrap_bootstrap;
         let bwrap_pid: Option<libc::pid_t> = if skip_bwrap_bootstrap {
             Some(root_pid)
@@ -193,12 +216,14 @@ mod linux_x86_64 {
         let mut root_signal: Option<i32> = None;
         let mut root_rusage: libc::rusage = unsafe { std::mem::zeroed() };
         let mut max_rss_kb: u64 = 0;
-        let mut child_user_ms: u64 = 0;
-        let mut child_sys_ms: u64 = 0;
-        let mut child_minflt: u64 = 0;
-        let mut child_majflt: u64 = 0;
-        let mut child_nvcsw: u64 = 0;
-        let mut child_nivcsw: u64 = 0;
+        let mut orphan_user_ms: u64 = 0;
+        let mut orphan_sys_ms: u64 = 0;
+        let mut orphan_minflt: u64 = 0;
+        let mut orphan_majflt: u64 = 0;
+        let mut orphan_nvcsw: u64 = 0;
+        let mut orphan_nivcsw: u64 = 0;
+        let mut child_peak_user_ms: u64 = 0;
+        let mut child_peak_sys_ms: u64 = 0;
         let mut root_exited = false;
         let mut timed_out = false;
         let mut poll_us: u64 = 100;
@@ -241,6 +266,7 @@ mod linux_x86_64 {
 
             if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
                 known_tids.remove(&tid);
+                exited_tids.insert(tid);
                 max_rss_kb = max_rss_kb.max(ru.ru_maxrss.max(0) as u64);
                 if tid == root_pid {
                     let (ec, sig) = decode_wait_status(status);
@@ -255,13 +281,24 @@ mod linux_x86_64 {
                         }
                     }
                 } else {
-                    // Capture inner namespace workload CPU/faults even if bwrap doesn't propagate them
-                    child_user_ms = child_user_ms.max(timeval_to_ms(ru.ru_utime));
-                    child_sys_ms = child_sys_ms.max(timeval_to_ms(ru.ru_stime));
-                    child_minflt = child_minflt.max(ru.ru_minflt.max(0) as u64);
-                    child_majflt = child_majflt.max(ru.ru_majflt.max(0) as u64);
-                    child_nvcsw = child_nvcsw.max(ru.ru_nvcsw.max(0) as u64);
-                    child_nivcsw = child_nivcsw.max(ru.ru_nivcsw.max(0) as u64);
+                    let u = timeval_to_ms(ru.ru_utime);
+                    let s = timeval_to_ms(ru.ru_stime);
+                    child_peak_user_ms = child_peak_user_ms.max(u);
+                    child_peak_sys_ms = child_peak_sys_ms.max(s);
+                    // If tid's parent already exited (double-forked/reparented orphan),
+                    // its rusage was NEVER folded into parent/root_rusage — sum it without double-counting!
+                    let parent_already_dead = parent_of
+                        .get(&tid)
+                        .map(|p| exited_tids.contains(p))
+                        .unwrap_or(false);
+                    if parent_already_dead {
+                        orphan_user_ms = orphan_user_ms.saturating_add(u);
+                        orphan_sys_ms = orphan_sys_ms.saturating_add(s);
+                        orphan_minflt = orphan_minflt.saturating_add(ru.ru_minflt.max(0) as u64);
+                        orphan_majflt = orphan_majflt.saturating_add(ru.ru_majflt.max(0) as u64);
+                        orphan_nvcsw = orphan_nvcsw.saturating_add(ru.ru_nvcsw.max(0) as u64);
+                        orphan_nivcsw = orphan_nivcsw.saturating_add(ru.ru_nivcsw.max(0) as u64);
+                    }
                 }
                 if root_exited && known_tids.is_empty() {
                     break;
@@ -316,10 +353,11 @@ mod linux_x86_64 {
                             )
                         };
                         if r == 0 && new_tid > 0 {
-                            known_tids.insert(new_tid as libc::pid_t);
+                            let child_tid = new_tid as libc::pid_t;
+                            known_tids.insert(child_tid);
+                            parent_of.insert(child_tid, tid);
                         }
                     } else if event == libc::PTRACE_EVENT_EXEC {
-                        // Authoritative post-exec resolution: catches symlinks, shebangs, and zero ENOENT noise!
                         if skip_bwrap_bootstrap && bwrap_pid != Some(tid) {
                             active_audit = true;
                         }
@@ -327,8 +365,10 @@ mod linux_x86_64 {
                             total_events += 1;
                             if let Ok(exe) = fs::read_link(format!("/proc/{}/exe", tid)) {
                                 let exe_s = exe.to_string_lossy().into_owned();
-                                let arg1 = read_proc_cmdline_arg1(tid);
-                                record_exec_with_loader(&exe_s, arg1.as_deref(), &mut execs);
+                                let cmdline = read_proc_cmdline(tid);
+                                let tid_cwd = fs::read_link(format!("/proc/{}/cwd", tid))
+                                    .unwrap_or_else(|_| canonical_root.clone());
+                                record_exec_with_loader(&exe_s, &cmdline, &tid_cwd, &mut execs);
                             }
                         }
                     }
@@ -337,8 +377,16 @@ mod linux_x86_64 {
                     }
                 } else if sig == libc::SIGSTOP {
                     known_tids.insert(tid);
-                    unsafe {
-                        libc::ptrace(libc::PTRACE_SYSCALL, tid, 0, 0);
+                    if initial_stop_seen.insert(tid) {
+                        // First SIGSTOP of a newly attached clone/fork tracee: suppress
+                        unsafe {
+                            libc::ptrace(libc::PTRACE_SYSCALL, tid, 0, 0);
+                        }
+                    } else {
+                        // Application-sent SIGSTOP: forward genuinely
+                        unsafe {
+                            libc::ptrace(libc::PTRACE_SYSCALL, tid, 0, libc::SIGSTOP);
+                        }
                     }
                 } else {
                     unsafe {
@@ -351,20 +399,29 @@ mod linux_x86_64 {
         let wall_ms = start.elapsed().as_millis() as u64;
         let stdout = out_rx
             .recv_timeout(Duration::from_millis(250))
-            .unwrap_or_else(|_| empty_stream_digest());
+            .unwrap_or_else(|_| out_state.lock().unwrap().snapshot(true));
         let stderr = err_rx
             .recv_timeout(Duration::from_millis(250))
-            .unwrap_or_else(|_| empty_stream_digest());
+            .unwrap_or_else(|_| err_state.lock().unwrap().snapshot(true));
+
+        let user_ms = timeval_to_ms(root_rusage.ru_utime)
+            .saturating_add(orphan_user_ms)
+            .max(child_peak_user_ms);
+        let sys_ms = timeval_to_ms(root_rusage.ru_stime)
+            .saturating_add(orphan_sys_ms)
+            .max(child_peak_sys_ms);
 
         let rusage = ResourceUsage {
             wall_ms,
-            user_ms: timeval_to_ms(root_rusage.ru_utime).max(child_user_ms),
-            sys_ms: timeval_to_ms(root_rusage.ru_stime).max(child_sys_ms),
+            user_ms,
+            sys_ms,
             peak_rss_kb: max_rss_kb.max(root_rusage.ru_maxrss.max(0) as u64),
-            minor_page_faults: (root_rusage.ru_minflt.max(0) as u64).max(child_minflt),
-            major_page_faults: (root_rusage.ru_majflt.max(0) as u64).max(child_majflt),
-            voluntary_ctx_switches: (root_rusage.ru_nvcsw.max(0) as u64).max(child_nvcsw),
-            involuntary_ctx_switches: (root_rusage.ru_nivcsw.max(0) as u64).max(child_nivcsw),
+            minor_page_faults: (root_rusage.ru_minflt.max(0) as u64).saturating_add(orphan_minflt),
+            major_page_faults: (root_rusage.ru_majflt.max(0) as u64).saturating_add(orphan_majflt),
+            voluntary_ctx_switches: (root_rusage.ru_nvcsw.max(0) as u64)
+                .saturating_add(orphan_nvcsw),
+            involuntary_ctx_switches: (root_rusage.ru_nivcsw.max(0) as u64)
+                .saturating_add(orphan_nivcsw),
         };
 
         let outcome = ExecOutcome {
@@ -394,35 +451,30 @@ mod linux_x86_64 {
         Ok((outcome, audit))
     }
 
-    fn record_exec_with_loader(exe: &str, arg1: Option<&str>, execs: &mut BTreeSet<String>) {
+    fn record_exec_with_loader(
+        exe: &str,
+        argv: &[String],
+        cwd: &Path,
+        execs: &mut BTreeSet<String>,
+    ) {
         execs.insert(exe.to_string());
-        let base = Path::new(exe)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(exe);
-        // Catch direct dynamic-loader invocation like `/lib64/ld-linux-x86-64.so.2 /usr/bin/curl`
-        if (base.starts_with("ld-linux") || base.starts_with("ld-musl"))
-            && let Some(target) = arg1
-            && !target.starts_with('-')
+        if is_dynamic_loader_name(exe)
+            && let Some(target) = extract_loader_target(argv)
         {
-            execs.insert(canonicalize_best_effort(target));
+            let resolved = resolve_against_base(&target, cwd);
+            execs.insert(canonicalize_best_effort(&resolved));
         }
     }
 
-    fn read_proc_cmdline_arg1(tid: libc::pid_t) -> Option<String> {
-        let bytes = fs::read(format!("/proc/{}/cmdline", tid)).ok()?;
-        let mut parts = bytes.split(|&b| b == 0);
-        let _arg0 = parts.next()?;
-        for part in parts {
-            if part.is_empty() {
-                continue;
-            }
-            let s = String::from_utf8_lossy(part).into_owned();
-            if !s.starts_with('-') {
-                return Some(s);
-            }
-        }
-        None
+    fn read_proc_cmdline(tid: libc::pid_t) -> Vec<String> {
+        let Ok(bytes) = fs::read(format!("/proc/{}/cmdline", tid)) else {
+            return Vec::new();
+        };
+        bytes
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -438,15 +490,18 @@ mod linux_x86_64 {
         external_writes: &mut BTreeSet<String>,
         total_events: &mut usize,
     ) {
+        // Fail closed across ALL syscall gates if a 32-bit/compat syscall ABI (e.g. int $0x80) is invoked!
         if info.arch != AUDIT_ARCH_X86_64 {
             if *active_audit {
                 *total_events += 1;
-                execs.insert(format!("<non-x86_64-syscall-arch:0x{:x}>", info.arch));
+                let tag = format!("<non-x86_64-syscall-arch:0x{:x}>", info.arch);
+                execs.insert(tag.clone());
+                network_connects.insert(tag.clone());
+                external_writes.insert(tag);
             }
             return;
         }
 
-        // Fixed root_pid gating: never blind auditing if the target binary itself is named "bwrap"!
         if !*active_audit {
             if bwrap_pid != Some(tid) && (info.nr == SYS_EXECVE || info.nr == SYS_EXECVEAT) {
                 *active_audit = true;
@@ -461,9 +516,7 @@ mod linux_x86_64 {
         let allow_ephemeral_tmp = skip_bwrap_bootstrap;
 
         match info.nr {
-            SYS_EXECVE | SYS_EXECVEAT => {
-                // Real canonical binary is recorded on PTRACE_EVENT_EXEC (catches symlinks/shebangs with zero ENOENT noise)
-            }
+            SYS_EXECVE | SYS_EXECVEAT => {}
             SYS_IO_URING_SETUP | SYS_IO_URING_ENTER => {
                 *total_events += 1;
                 network_connects.insert("<io_uring-untraceable-bypass>".to_string());
@@ -471,7 +524,9 @@ mod linux_x86_64 {
             }
             SYS_CONNECT | SYS_BIND => {
                 *total_events += 1;
-                if let Some(ep) = read_remote_sockaddr(tid, info.args[1], info.args[2]) {
+                if let Some(ep) =
+                    read_remote_sockaddr(tid, info.args[1], info.args[2], canonical_root)
+                {
                     network_connects.insert(ep);
                 }
             }
@@ -481,19 +536,26 @@ mod linux_x86_64 {
             }
             SYS_SENDTO if info.args[4] != 0 && info.args[5] > 0 => {
                 *total_events += 1;
-                if let Some(ep) = read_remote_sockaddr(tid, info.args[4], info.args[5]) {
+                if let Some(ep) =
+                    read_remote_sockaddr(tid, info.args[4], info.args[5], canonical_root)
+                {
                     network_connects.insert(ep);
                 }
             }
             SYS_SENDMSG if info.args[1] != 0 => {
-                inspect_msghdr(tid, info.args[1], network_connects, total_events);
+                inspect_msghdr(
+                    tid,
+                    info.args[1],
+                    canonical_root,
+                    network_connects,
+                    total_events,
+                );
             }
             SYS_SENDMMSG if info.args[1] != 0 && info.args[2] > 0 => {
-                // struct mmsghdr { struct msghdr msg_hdr (56 bytes); unsigned int msg_len; pad (4); } = 64 bytes on x86_64
                 let count = info.args[2].min(64);
                 for idx in 0..count {
                     let elem_ptr = info.args[1].wrapping_add(idx * 64);
-                    inspect_msghdr(tid, elem_ptr, network_connects, total_events);
+                    inspect_msghdr(tid, elem_ptr, canonical_root, network_connects, total_events);
                 }
             }
             SYS_OPEN => {
@@ -551,7 +613,7 @@ mod linux_x86_64 {
             }
             SYS_CREAT | SYS_UNLINK | SYS_TRUNCATE | SYS_MKDIR | SYS_RMDIR | SYS_CHMOD
             | SYS_CHOWN | SYS_LCHOWN | SYS_MKNOD | SYS_SETXATTR | SYS_LSETXATTR
-            | SYS_REMOVEXATTR => {
+            | SYS_REMOVEXATTR | SYS_LREMOVEXATTR | SYS_UTIME | SYS_UTIMES => {
                 *total_events += 1;
                 if let Some(p) = read_remote_cstr(tid, info.args[0]) {
                     check_external_write(
@@ -564,8 +626,18 @@ mod linux_x86_64 {
                     );
                 }
             }
+            SYS_FCHMOD | SYS_FCHOWN | SYS_FSETXATTR | SYS_FREMOVEXATTR => {
+                *total_events += 1;
+                check_external_fd_write(
+                    tid,
+                    info.args[0] as i32,
+                    canonical_root,
+                    allow_ephemeral_tmp,
+                    external_writes,
+                );
+            }
             SYS_UNLINKAT | SYS_MKDIRAT | SYS_MKNODAT | SYS_FCHOWNAT | SYS_FCHMODAT
-            | SYS_FCHMODAT2 => {
+            | SYS_FCHMODAT2 | SYS_FUTIMESAT => {
                 *total_events += 1;
                 if let Some(p) = read_remote_cstr(tid, info.args[1]) {
                     check_external_write(
@@ -578,13 +650,24 @@ mod linux_x86_64 {
                     );
                 }
             }
-            SYS_UTIMENSAT if info.args[1] != 0 => {
+            SYS_UTIMENSAT => {
                 *total_events += 1;
-                if let Some(p) = read_remote_cstr(tid, info.args[1]) {
-                    check_external_write(
+                if info.args[1] != 0 {
+                    if let Some(p) = read_remote_cstr(tid, info.args[1]) {
+                        check_external_write(
+                            tid,
+                            info.args[0] as i32,
+                            &p,
+                            canonical_root,
+                            allow_ephemeral_tmp,
+                            external_writes,
+                        );
+                    }
+                } else {
+                    // futimens(fd, times) passes pathname = NULL
+                    check_external_fd_write(
                         tid,
                         info.args[0] as i32,
-                        &p,
                         canonical_root,
                         allow_ephemeral_tmp,
                         external_writes,
@@ -662,16 +745,17 @@ mod linux_x86_64 {
     fn inspect_msghdr(
         tid: libc::pid_t,
         msg_ptr: u64,
+        canonical_root: &Path,
         network_connects: &mut BTreeSet<String>,
         total_events: &mut usize,
     ) {
-        let mut hdr = [0u8; 16]; // msg_name (u64) + msg_namelen (u32) + pad
+        let mut hdr = [0u8; 16];
         if read_remote_bytes(tid, msg_ptr, &mut hdr) {
             let name_ptr = u64::from_ne_bytes(hdr[0..8].try_into().unwrap());
             let name_len = u32::from_ne_bytes(hdr[8..12].try_into().unwrap()) as u64;
             if name_ptr != 0 && name_len > 0 {
                 *total_events += 1;
-                if let Some(ep) = read_remote_sockaddr(tid, name_ptr, name_len) {
+                if let Some(ep) = read_remote_sockaddr(tid, name_ptr, name_len, canonical_root) {
                     network_connects.insert(ep);
                 }
             }
@@ -685,6 +769,29 @@ mod linux_x86_64 {
             || (flags & (libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND)) != 0
     }
 
+    fn check_external_fd_write(
+        tid: libc::pid_t,
+        fd: i32,
+        canonical_root: &Path,
+        allow_ephemeral_tmp: bool,
+        external_writes: &mut BTreeSet<String>,
+    ) {
+        if let Ok(target) = fs::read_link(format!("/proc/{}/fd/{}", tid, fd)) {
+            let t_str = target.to_string_lossy();
+            if t_str.starts_with("pipe:[") || t_str.starts_with("socket:[") {
+                return;
+            }
+            if is_external_write_path_opts(&t_str, canonical_root, allow_ephemeral_tmp) {
+                external_writes.insert(t_str.into_owned());
+            }
+        }
+    }
+
+    enum TraceeResolution {
+        SafeStdioPipe,
+        Path(String),
+    }
+
     fn check_external_write(
         tid: libc::pid_t,
         dirfd: i32,
@@ -693,51 +800,144 @@ mod linux_x86_64 {
         allow_ephemeral_tmp: bool,
         external_writes: &mut BTreeSet<String>,
     ) {
-        let resolved = resolve_for_tid(tid, dirfd, raw_path, canonical_root);
-        // Resolve tracee-scoped /proc/self/* (prevents O_PATH + dup2 + /proc/self/fd/0 bypass!)
-        let tracee_scoped = rewrite_tracee_proc_path(tid, &resolved);
-        let real_path = canonicalize_best_effort(&tracee_scoped);
-        if is_external_write_path_opts(&real_path, canonical_root, allow_ephemeral_tmp) {
-            external_writes.insert(real_path);
+        let initial = resolve_for_tid(tid, dirfd, raw_path, canonical_root);
+        match resolve_tracee_hop_by_hop(tid, &initial) {
+            TraceeResolution::SafeStdioPipe => {}
+            TraceeResolution::Path(real_path) => {
+                if is_external_write_path_opts(&real_path, canonical_root, allow_ephemeral_tmp) {
+                    external_writes.insert(real_path);
+                }
+            }
         }
     }
 
-    /// Rewrites `/proc/self/...` and `/proc/thread-self/...` in the TRACEE's context (`/proc/<tid>/...`),
-    /// resolving `/proc/<tid>/fd/<n>` via kernel `read_link` and `/proc/<tid>/root/...` to `/...`.
-    fn rewrite_tracee_proc_path(tid: libc::pid_t, path: &str) -> String {
-        let normalized = if let Some(rest) = path.strip_prefix("/proc/self/") {
-            format!("/proc/{}/{}", tid, rest)
-        } else if let Some(rest) = path.strip_prefix("/proc/thread-self/") {
-            format!("/proc/{}/{}", tid, rest)
-        } else {
-            path.to_string()
-        };
+    /// Walks symlinks hop-by-hop strictly in the TRACEE's `/proc/<tid>` context so workspace symlinks
+    /// pointing to `/proc/self/fd/0` or `/dev/stdout` NEVER resolve against receiptgate's own fds!
+    fn resolve_tracee_hop_by_hop(tid: libc::pid_t, start_path: &str) -> TraceeResolution {
+        let mut current = normalize_lexical(Path::new(start_path));
 
-        let proc_root_prefix = format!("/proc/{}/root", tid);
-        if let Some(rest) = normalized.strip_prefix(&proc_root_prefix) {
-            if rest.is_empty() {
-                return "/".to_string();
+        for _ in 0..40 {
+            // 1. Rewrite /dev/std*, /dev/fd/*, /proc/self/*, /proc/thread-self/* into /proc/<tid>/*
+            current = rewrite_magic_proc_dev(tid, &current);
+
+            // 2. Strip /proc/<pid>/root prefix
+            if let Some(stripped) = strip_proc_pid_root(&current) {
+                current = normalize_lexical(Path::new(&stripped));
+                continue;
             }
-            if rest.starts_with('/') {
-                return normalize_lexical(Path::new(rest));
+
+            // 3. Resolve /proc/<target_tid>/fd/<n>[/suffix] directly via kernel read_link
+            if let Some((target_tid, fd_str, suffix)) = parse_proc_pid_fd(&current) {
+                if let Ok(link_target) = fs::read_link(format!("/proc/{}/fd/{}", target_tid, fd_str))
+                {
+                    let lt = link_target.to_string_lossy();
+                    if suffix.is_none()
+                        && matches!(fd_str.as_str(), "0" | "1" | "2")
+                        && (lt.starts_with("pipe:[") || lt.starts_with("socket:["))
+                    {
+                        return TraceeResolution::SafeStdioPipe;
+                    }
+                    current = match suffix {
+                        Some(s) => resolve_against_base(&s, Path::new(lt.as_ref())),
+                        None => normalize_lexical(Path::new(lt.as_ref())),
+                    };
+                    continue;
+                }
+                return TraceeResolution::Path(current);
+            }
+
+            // 4. Walk path prefixes from root to catch any intermediate or leaf symlink
+            let p = Path::new(&current);
+            let mut prefix = PathBuf::new();
+            let mut followed_symlink = false;
+            let comps: Vec<_> = p.components().collect();
+            for (idx, comp) in comps.iter().enumerate() {
+                prefix.push(comp.as_os_str());
+                if idx == 0 {
+                    continue; // "/"
+                }
+                if let Ok(meta) = fs::symlink_metadata(&prefix)
+                    && meta.file_type().is_symlink()
+                    && let Ok(target) = fs::read_link(&prefix)
+                {
+                    let mut next = if target.is_absolute() {
+                        target
+                    } else {
+                        prefix
+                            .parent()
+                            .unwrap_or_else(|| Path::new("/"))
+                            .join(target)
+                    };
+                    for rem in &comps[idx + 1..] {
+                        next.push(rem.as_os_str());
+                    }
+                    current = normalize_lexical(&next);
+                    followed_symlink = true;
+                    break;
+                }
+            }
+            if !followed_symlink {
+                return TraceeResolution::Path(current);
             }
         }
+        TraceeResolution::Path(current)
+    }
 
-        let proc_fd_prefix = format!("/proc/{}/fd/", tid);
-        if let Some(fd_part) = normalized.strip_prefix(&proc_fd_prefix) {
-            let (fd_str, suffix) = match fd_part.find('/') {
-                Some(idx) => (&fd_part[..idx], Some(&fd_part[idx + 1..])),
-                None => (fd_part, None),
-            };
-            if let Ok(target) = fs::read_link(format!("/proc/{}/fd/{}", tid, fd_str)) {
-                let base = target.to_string_lossy();
-                return match suffix {
-                    Some(s) => resolve_against_base(s, Path::new(base.as_ref())),
-                    None => normalize_lexical(Path::new(base.as_ref())),
-                };
-            }
+    fn rewrite_magic_proc_dev(tid: libc::pid_t, path: &str) -> String {
+        if path == "/dev/stdin" {
+            return format!("/proc/{}/fd/0", tid);
         }
-        normalized
+        if path == "/dev/stdout" {
+            return format!("/proc/{}/fd/1", tid);
+        }
+        if path == "/dev/stderr" {
+            return format!("/proc/{}/fd/2", tid);
+        }
+        if let Some(rest) = path.strip_prefix("/dev/fd/") {
+            return format!("/proc/{}/fd/{}", tid, rest);
+        }
+        if let Some(rest) = path.strip_prefix("/proc/self/") {
+            return format!("/proc/{}/{}", tid, rest);
+        }
+        if let Some(rest) = path.strip_prefix("/proc/thread-self/") {
+            return format!("/proc/{}/{}", tid, rest);
+        }
+        path.to_string()
+    }
+
+    fn strip_proc_pid_root(path: &str) -> Option<String> {
+        let rest = path.strip_prefix("/proc/")?;
+        let slash = rest.find('/')?;
+        let pid_part = &rest[..slash];
+        if pid_part.is_empty() || !pid_part.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let after_pid = &rest[slash + 1..];
+        if after_pid == "root" {
+            return Some("/".to_string());
+        }
+        after_pid.strip_prefix("root/").map(|s| format!("/{}", s))
+    }
+
+    fn parse_proc_pid_fd(path: &str) -> Option<(String, String, Option<String>)> {
+        let rest = path.strip_prefix("/proc/")?;
+        let slash = rest.find('/')?;
+        let pid_part = &rest[..slash];
+        if pid_part.is_empty() || !pid_part.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let fd_rest = rest[slash + 1..].strip_prefix("fd/")?;
+        if fd_rest.is_empty() {
+            return None;
+        }
+        match fd_rest.find('/') {
+            Some(idx) => Some((
+                pid_part.to_string(),
+                fd_rest[..idx].to_string(),
+                Some(fd_rest[idx + 1..].to_string()),
+            )),
+            None => Some((pid_part.to_string(), fd_rest.to_string(), None)),
+        }
     }
 
     fn resolve_for_tid(
@@ -841,12 +1041,17 @@ mod linux_x86_64 {
         }
     }
 
-    fn read_remote_sockaddr(tid: libc::pid_t, addr: u64, len: u64) -> Option<String> {
+    fn read_remote_sockaddr(
+        tid: libc::pid_t,
+        addr: u64,
+        len: u64,
+        canonical_root: &Path,
+    ) -> Option<String> {
         if addr == 0 || len < 2 {
             return None;
         }
-        let read_len = (len as usize).min(28);
-        let mut buf = [0u8; 28];
+        let read_len = (len as usize).min(110); // covers full sockaddr_un (2 + 108 bytes)
+        let mut buf = [0u8; 110];
         if !read_remote_bytes(tid, addr, &mut buf[..read_len]) {
             return None;
         }
@@ -861,6 +1066,31 @@ mod linux_x86_64 {
             octets.copy_from_slice(&buf[8..24]);
             let ip = Ipv6Addr::from(octets);
             Some(format!("AF_INET6:{}:{}", ip, port))
+        } else if family == libc::AF_UNIX && read_len > 2 {
+            let path_bytes = &buf[2..read_len];
+            let sun = if path_bytes[0] == 0 {
+                // Abstract Unix socket
+                let end = path_bytes[1..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(path_bytes.len() - 1);
+                format!("@{}", String::from_utf8_lossy(&path_bytes[1..1 + end]))
+            } else {
+                let end = path_bytes
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(path_bytes.len());
+                String::from_utf8_lossy(&path_bytes[..end]).into_owned()
+            };
+            if is_external_unix_socket(&sun, canonical_root) {
+                Some(format!("AF_UNIX:{}", sun))
+            } else {
+                None
+            }
+        } else if family == libc::AF_PACKET {
+            Some("AF_PACKET".to_string())
+        } else if family == AF_VSOCK {
+            Some("AF_VSOCK".to_string())
         } else {
             None
         }

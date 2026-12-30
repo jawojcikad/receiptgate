@@ -861,7 +861,12 @@ fn cmd_replay(args: &[String]) -> Result<u8, String> {
         ));
     }
 
-    if replay_outcome.stdout.sha256 == p.execution.stdout.sha256 {
+    if replay_outcome.stdout.truncated || p.execution.stdout.truncated {
+        mismatches.push(format!(
+            "stdout stream truncated (original={}, replay={})",
+            p.execution.stdout.truncated, replay_outcome.stdout.truncated
+        ));
+    } else if replay_outcome.stdout.sha256 == p.execution.stdout.sha256 {
         matches.push(format!(
             "stdout sha256 matched ({})",
             short_hex(&replay_outcome.stdout.sha256, 16)
@@ -1090,11 +1095,13 @@ fn unexecuted_outcome(argv: &[String]) -> ExecOutcome {
             bytes: 0,
             sha256: empty_hash.clone(),
             tail_utf8: String::new(),
+            truncated: false,
         },
         stderr: StreamDigest {
             bytes: 0,
             sha256: empty_hash,
             tail_utf8: String::new(),
+            truncated: false,
         },
     }
 }

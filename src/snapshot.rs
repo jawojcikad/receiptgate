@@ -112,9 +112,23 @@ pub fn safe_workspace_existing_file(workspace: &Path, rel: &str) -> Result<PathB
 }
 
 pub fn default_ignore_globs() -> Vec<String> {
+    // Ignore git object/index/ref churn while keeping `.git/hooks/**` and `.git/config` visible to diff/deny rules!
     vec![
-        ".git".to_string(),
-        ".git/**".to_string(),
+        ".git/objects".to_string(),
+        ".git/objects/**".to_string(),
+        ".git/refs".to_string(),
+        ".git/refs/**".to_string(),
+        ".git/logs".to_string(),
+        ".git/logs/**".to_string(),
+        ".git/index".to_string(),
+        ".git/index.lock".to_string(),
+        ".git/HEAD".to_string(),
+        ".git/FETCH_HEAD".to_string(),
+        ".git/ORIG_HEAD".to_string(),
+        ".git/COMMIT_EDITMSG".to_string(),
+        ".git/packed-refs".to_string(),
+        ".git/info".to_string(),
+        ".git/info/**".to_string(),
         ".receiptgate".to_string(),
         ".receiptgate/**".to_string(),
         "target".to_string(),

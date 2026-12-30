@@ -763,6 +763,15 @@ pub fn evaluate_ensures(
             Some(t) => {
                 let mut forbidden = Vec::new();
                 for bin in &t.execs {
+                    // Fail closed on fileless memfd / deleted binaries or non-x86_64 compat ABI syscalls
+                    if bin.starts_with("/memfd:")
+                        || bin.ends_with(" (deleted)")
+                        || bin.starts_with("<non-x86_64-syscall-arch:")
+                        || bin.starts_with("<unresolvable-fd-exec:")
+                    {
+                        forbidden.push(bin.clone());
+                        continue;
+                    }
                     let base = Path::new(bin)
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -875,35 +884,54 @@ pub fn run_oracles(
         let mut diff_ok = true;
         let mut divergence_detail = None;
         if let Some(ref target_name) = spec.match_stdout_of {
-            match stdout_hashes.get(target_name) {
-                Some(ref_hash) => {
-                    if ref_hash != &outcome.stdout.sha256 {
+            if outcome.stdout.truncated {
+                diff_ok = false;
+                divergence_detail = Some(
+                    "FAIL-CLOSED: candidate stdout stream was truncated/held open by orphan process"
+                        .to_string(),
+                );
+            } else {
+                match stdout_hashes.get(target_name) {
+                    Some(ref_hash) if ref_hash == "<truncated>" => {
                         diff_ok = false;
                         divergence_detail = Some(format!(
-                            "DIVERGENCE vs '{}': expected stdout sha256:{}, got sha256:{}",
-                            target_name,
-                            short_hex(ref_hash, 12),
-                            short_hex(&outcome.stdout.sha256, 12)
-                        ));
-                    } else {
-                        divergence_detail = Some(format!(
-                            "byte-exact stdout match with '{}' ({})",
-                            target_name,
-                            short_hex(ref_hash, 12)
+                            "FAIL-CLOSED: reference oracle '{}' stdout stream was truncated",
+                            target_name
                         ));
                     }
-                }
-                None => {
-                    diff_ok = false;
-                    divergence_detail = Some(format!(
-                        "reference oracle '{}' not found earlier in contract",
-                        target_name
-                    ));
+                    Some(ref_hash) => {
+                        if ref_hash != &outcome.stdout.sha256 {
+                            diff_ok = false;
+                            divergence_detail = Some(format!(
+                                "DIVERGENCE vs '{}': expected stdout sha256:{}, got sha256:{}",
+                                target_name,
+                                short_hex(ref_hash, 12),
+                                short_hex(&outcome.stdout.sha256, 12)
+                            ));
+                        } else {
+                            divergence_detail = Some(format!(
+                                "byte-exact stdout match with '{}' ({})",
+                                target_name,
+                                short_hex(ref_hash, 12)
+                            ));
+                        }
+                    }
+                    None => {
+                        diff_ok = false;
+                        divergence_detail = Some(format!(
+                            "reference oracle '{}' not found earlier in contract",
+                            target_name
+                        ));
+                    }
                 }
             }
         }
 
-        stdout_hashes.insert(spec.name.clone(), outcome.stdout.sha256.clone());
+        if outcome.stdout.truncated {
+            stdout_hashes.insert(spec.name.clone(), "<truncated>".to_string());
+        } else {
+            stdout_hashes.insert(spec.name.clone(), outcome.stdout.sha256.clone());
+        }
 
         let passed = exit_ok && wall_ok && rss_ok && diff_ok;
         let effective_pass = passed || !spec.required;
@@ -969,7 +997,7 @@ max_peak_rss_kb = 1048576 # 1 GiB
 
 [ensures]
 allow_exit_codes = [0]
-deny_write_globs = [".github/**", ".env", ".env.*", "receiptgate.toml"]
+deny_write_globs = [".github/**", ".git/hooks/**", ".git/config", ".env", ".env.*", "receiptgate.toml"]
 deny_network = true
 deny_exec = ["curl", "wget", "nc", "ncat", "ssh", "scp"]
 deny_external_writes = true
@@ -990,7 +1018,7 @@ max_peak_rss_kb = 2097152 # 2 GiB
 
 [ensures]
 allow_exit_codes = [0]
-deny_write_globs = [".github/**", "receiptgate.toml"]
+deny_write_globs = [".github/**", ".git/hooks/**", ".git/config", "receiptgate.toml"]
 deny_network = true
 deny_exec = ["curl", "wget", "nc"]
 "#;
@@ -1012,7 +1040,7 @@ max_peak_rss_kb = 262144 # 256 MiB
 
 [ensures]
 allow_exit_codes = [0]
-deny_write_globs = [".github/**", ".env", ".env.*", "receiptgate.toml"]
+deny_write_globs = [".github/**", ".git/hooks/**", ".git/config", ".env", ".env.*", "receiptgate.toml"]
 deny_network = true
 deny_exec = ["curl", "wget", "nc", "ncat", "ssh", "scp"]
 deny_external_writes = true

@@ -129,6 +129,8 @@ pub fn wrap_with_bwrap(
         "--dev".to_string(),
         "/dev".to_string(),
         "--tmpfs".to_string(),
+        "/dev/shm".to_string(),
+        "--tmpfs".to_string(),
         "/tmp".to_string(),
         "--tmpfs".to_string(),
         "/run".to_string(),
@@ -156,29 +158,50 @@ pub fn wrap_with_bwrap(
 
     let mut masked_paths = Vec::new();
 
-    // 4. Mask `<workspace>/.receiptgate` with empty tmpfs (hides signing keys)
-    let rg_dir = workspace.join(".receiptgate");
-    if rg_dir.exists() {
-        let rg_str = rg_dir.to_string_lossy().into_owned();
-        cmd.push("--tmpfs".to_string());
-        cmd.push(rg_str.clone());
-        masked_paths.push(rg_str);
+    // 4. Mask `<workspace>/.receiptgate` safely (handle dir / regular file / symlink without crashing bwrap)
+    let rg_path = workspace.join(".receiptgate");
+    if let Ok(meta) = std::fs::symlink_metadata(&rg_path) {
+        if meta.is_dir() {
+            let rg_str = rg_path.to_string_lossy().into_owned();
+            cmd.push("--tmpfs".to_string());
+            cmd.push(rg_str.clone());
+            masked_paths.push(rg_str);
+        } else if meta.is_file() {
+            let rg_str = rg_path.to_string_lossy().into_owned();
+            cmd.push("--ro-bind".to_string());
+            cmd.push("/dev/null".to_string());
+            cmd.push(rg_str.clone());
+            masked_paths.push(rg_str);
+        }
     }
 
-    // 5. Protect `<workspace>/.git` (prevents .git/hooks persistence and GITHUB_TOKEN theft from .git/config)
+    // 5. Protect `<workspace>/.git` (prevents .git/hooks persistence and token theft from config/FETCH_HEAD/logs)
     let git_dir = workspace.join(".git");
     if !spec.allow_git_write && git_dir.is_dir() {
         let git_str = git_dir.to_string_lossy().into_owned();
         cmd.push("--ro-bind".to_string());
         cmd.push(git_str.clone());
         cmd.push(git_str);
-        let git_cfg = git_dir.join("config");
-        if git_cfg.is_file() {
-            let cfg_str = git_cfg.to_string_lossy().into_owned();
-            cmd.push("--ro-bind".to_string());
-            cmd.push("/dev/null".to_string());
-            cmd.push(cfg_str.clone());
-            masked_paths.push(cfg_str);
+        for secret_file in ["config", "FETCH_HEAD"] {
+            let f = git_dir.join(secret_file);
+            if let Ok(m) = std::fs::symlink_metadata(&f)
+                && m.is_file()
+            {
+                let f_str = f.to_string_lossy().into_owned();
+                cmd.push("--ro-bind".to_string());
+                cmd.push("/dev/null".to_string());
+                cmd.push(f_str.clone());
+                masked_paths.push(f_str);
+            }
+        }
+        let git_logs = git_dir.join("logs");
+        if let Ok(m) = std::fs::symlink_metadata(&git_logs)
+            && m.is_dir()
+        {
+            let l_str = git_logs.to_string_lossy().into_owned();
+            cmd.push("--tmpfs".to_string());
+            cmd.push(l_str.clone());
+            masked_paths.push(l_str);
         }
     }
 
@@ -186,7 +209,7 @@ pub fn wrap_with_bwrap(
     if let Some(sk) = sign_key_path
         && let Ok(canon_sk) = std::fs::canonicalize(sk)
     {
-        let inside_ws = canon_sk.starts_with(workspace) && !canon_sk.starts_with(&rg_dir);
+        let inside_ws = canon_sk.starts_with(workspace) && !canon_sk.starts_with(&rg_path);
         let inside_ro = extra_ro_paths.iter().any(|r| canon_sk.starts_with(r));
         if inside_ws || inside_ro {
             let sk_str = canon_sk.to_string_lossy().into_owned();
@@ -199,7 +222,7 @@ pub fn wrap_with_bwrap(
         }
     }
 
-    // 7. Recursively mask secret files AND directories matched by `sandbox.mask_files` (fail-closed on limit)
+    // 7. Recursively mask secret files & dirs matched by `sandbox.mask_files` (never mount onto symlinks!)
     if !spec.mask_files.is_empty() {
         let mask_set = crate::snapshot::build_globset(&spec.mask_files)?;
         let mut candidates = Vec::new();
@@ -210,21 +233,49 @@ pub fn wrap_with_bwrap(
             &mut candidates,
             MAX_MASKED_ENTRIES,
         )?;
-        for (target, is_dir) in candidates {
-            let t_str = target.to_string_lossy().into_owned();
-            if masked_paths.contains(&t_str) {
-                continue;
-            }
-            if is_dir {
-                cmd.push("--tmpfs".to_string());
-                cmd.push(t_str.clone());
-                masked_paths.push(t_str);
-            } else if target.exists() {
-                // Only bind /dev/null on regular files or symlinks whose target exists (avoids bwrap ENOENT crash on dangling symlinks)
-                cmd.push("--ro-bind".to_string());
-                cmd.push("/dev/null".to_string());
-                cmd.push(t_str.clone());
-                masked_paths.push(t_str);
+        for (target, kind) in candidates {
+            match kind {
+                MaskKind::Dir => {
+                    let t_str = target.to_string_lossy().into_owned();
+                    if !masked_paths.contains(&t_str) {
+                        cmd.push("--tmpfs".to_string());
+                        cmd.push(t_str.clone());
+                        masked_paths.push(t_str);
+                    }
+                }
+                MaskKind::File => {
+                    let t_str = target.to_string_lossy().into_owned();
+                    if !masked_paths.contains(&t_str) {
+                        cmd.push("--ro-bind".to_string());
+                        cmd.push("/dev/null".to_string());
+                        cmd.push(t_str.clone());
+                        masked_paths.push(t_str);
+                    }
+                }
+                MaskKind::Symlink => {
+                    // Never pass a symlink as a bwrap mount destination (bwrap aborts!).
+                    // If the symlink target is inside workspace or ro_binds, mask the canonical target instead;
+                    // if outside, it is already unreachable inside the mount namespace.
+                    if let Ok(canon) = std::fs::canonicalize(&target) {
+                        let reachable = canon.starts_with(workspace)
+                            || extra_ro_paths.iter().any(|r| canon.starts_with(r));
+                        if reachable {
+                            let c_str = canon.to_string_lossy().into_owned();
+                            if !masked_paths.contains(&c_str) {
+                                if canon.is_dir() {
+                                    cmd.push("--tmpfs".to_string());
+                                    cmd.push(c_str.clone());
+                                    masked_paths.push(c_str);
+                                } else if canon.is_file() {
+                                    cmd.push("--ro-bind".to_string());
+                                    cmd.push("/dev/null".to_string());
+                                    cmd.push(c_str.clone());
+                                    masked_paths.push(c_str);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -280,14 +331,16 @@ fn sanitize_path(ro_binds: &[String], workspace: &Path) -> String {
     let host_path = env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
     let mut kept = Vec::new();
     for entry in host_path.split(':') {
-        if entry.is_empty() {
+        if entry.is_empty() || !entry.starts_with('/') {
             continue;
         }
-        let p = Path::new(entry);
+        // Collapse `..` components before checking prefix so `/usr/bin/../../home/user` cannot leak
+        let norm_str = crate::trace::normalize_lexical(Path::new(entry));
+        let p = Path::new(&norm_str);
         let mounted = p.starts_with(workspace)
             || ro_binds.iter().any(|r| p.starts_with(Path::new(r)));
-        if mounted && !kept.iter().any(|k| k == entry) {
-            kept.push(entry.to_string());
+        if mounted && !kept.iter().any(|k| k == &norm_str) {
+            kept.push(norm_str);
         }
     }
     if kept.is_empty() {
@@ -297,11 +350,18 @@ fn sanitize_path(ro_binds: &[String], workspace: &Path) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MaskKind {
+    Dir,
+    File,
+    Symlink,
+}
+
 fn collect_mask_candidates(
     root: &Path,
     dir: &Path,
     mask_set: &globset::GlobSet,
-    out: &mut Vec<(PathBuf, bool)>,
+    out: &mut Vec<(PathBuf, MaskKind)>,
     limit: usize,
 ) -> Result<(), String> {
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -328,7 +388,7 @@ fn collect_mask_candidates(
             .to_string_lossy()
             .replace('\\', "/");
 
-        if meta.is_dir() {
+        if meta.file_type().is_symlink() {
             if mask_set.is_match(&rel) || mask_set.is_match(&name) {
                 if out.len() >= limit {
                     return Err(format!(
@@ -336,20 +396,28 @@ fn collect_mask_candidates(
                         limit
                     ));
                 }
-                out.push((path, true));
+                out.push((path, MaskKind::Symlink));
+            }
+        } else if meta.is_dir() {
+            if mask_set.is_match(&rel) || mask_set.is_match(&name) {
+                if out.len() >= limit {
+                    return Err(format!(
+                        "FAIL-CLOSED: sandbox.mask_files matched more than {} entries; refine globs",
+                        limit
+                    ));
+                }
+                out.push((path, MaskKind::Dir));
             } else {
                 collect_mask_candidates(root, &path, mask_set, out, limit)?;
             }
-        } else if (meta.is_file() || meta.file_type().is_symlink())
-            && (mask_set.is_match(&rel) || mask_set.is_match(&name))
-        {
+        } else if meta.is_file() && (mask_set.is_match(&rel) || mask_set.is_match(&name)) {
             if out.len() >= limit {
                 return Err(format!(
                     "FAIL-CLOSED: sandbox.mask_files matched more than {} entries; refine globs",
                     limit
                 ));
             }
-            out.push((path, false));
+            out.push((path, MaskKind::File));
         }
     }
     Ok(())
