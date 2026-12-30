@@ -220,7 +220,7 @@ pub fn inspect_elf64_bytes(display_path: &str, data: &[u8]) -> Result<ElfReport,
     // Parse program headers (fail closed on malformed / overlapping segments)
     let mut load_segments: Vec<LoadSegment> = Vec::new();
     let mut interpreter: Option<String> = None;
-    let mut pt_dynamic: Option<(usize, usize)> = None;
+    let mut pt_dynamic: Option<(usize, u64, usize, u64)> = None; // (p_offset, p_vaddr, p_filesz, p_memsz)
     let mut has_rwx_segment = false;
     let mut saw_gnu_stack = false;
     let mut has_exec_stack = false;
@@ -292,7 +292,7 @@ pub fn inspect_elf64_bytes(display_path: &str, data: &[u8]) -> Result<ElfReport,
                     let slice = data
                         .get(o..end_i)
                         .ok_or("malformed ELF: PT_INTERP points outside file")?;
-                    let s = read_cstr(slice, 0);
+                    let s = read_cstr_checked(slice, 0)?;
                     if s.is_empty() {
                         return Err("malformed ELF: PT_INTERP contains empty interpreter".into());
                     }
@@ -308,7 +308,7 @@ pub fn inspect_elf64_bytes(display_path: &str, data: &[u8]) -> Result<ElfReport,
                     if end_i > data.len() {
                         return Err("malformed ELF: PT_DYNAMIC points outside file".into());
                     }
-                    pt_dynamic = Some((o, sz));
+                    pt_dynamic = Some((o, p_vaddr, sz, p_memsz));
                 }
                 PT_GNU_STACK => {
                     saw_gnu_stack = true;
@@ -371,7 +371,7 @@ pub fn inspect_elf64_bytes(display_path: &str, data: &[u8]) -> Result<ElfReport,
                 .and_then(|e| data.get(o..e))
                 .ok_or("malformed ELF: shstrtab out of bounds")?;
             for &(sh_name, _, _, _, _) in &sections {
-                let name = read_cstr(shstrtab, sh_name as usize);
+                let name = read_cstr_checked(shstrtab, sh_name as usize)?;
                 if name.starts_with(".debug") || name.starts_with(".zdebug") {
                     has_debug_section = true;
                 }
@@ -379,9 +379,30 @@ pub fn inspect_elf64_bytes(display_path: &str, data: &[u8]) -> Result<ElfReport,
         }
     }
 
-    // Authoritatively parse PT_DYNAMIC (captures DT_NEEDED, DT_AUDIT, DT_DEPAUDIT, DT_AUXILIARY, DT_FILTER, DT_RPATH/RUNPATH)
-    let (needed_libs, rpaths) = if let Some((dyn_off, dyn_sz)) = pt_dynamic {
-        parse_dynamic_libs(data, end, dyn_off, dyn_sz, None, &load_segments)?
+    // Authoritatively parse PT_DYNAMIC via PT_LOAD p_vaddr mapping (matching glibc ld.so!)
+    // AND fail closed if PT_DYNAMIC.p_offset disagrees with its PT_LOAD-mapped offset.
+    let (needed_libs, rpaths) = if let Some((dyn_off, dyn_vaddr, dyn_sz, dyn_memsz)) = pt_dynamic {
+        if load_segments.is_empty() {
+            return Err("malformed ELF: PT_DYNAMIC present without PT_LOAD segments".into());
+        }
+        let Some((mapped_off, mapped_avail)) = vaddr_to_file_offset(dyn_vaddr, &load_segments)
+        else {
+            return Err(format!(
+                "malformed ELF: PT_DYNAMIC p_vaddr (0x{:x}) not covered by any PT_LOAD segment",
+                dyn_vaddr
+            ));
+        };
+        if mapped_off != dyn_off {
+            return Err(format!(
+                "malformed ELF: PT_DYNAMIC p_offset (0x{:x}) disagrees with PT_LOAD vaddr mapping (0x{:x})",
+                dyn_off, mapped_off
+            ));
+        }
+        let eff_sz = usize::try_from(dyn_memsz)
+            .unwrap_or(dyn_sz)
+            .max(dyn_sz)
+            .min(mapped_avail);
+        parse_dynamic_libs(data, end, mapped_off, eff_sz, None, &load_segments)?
     } else if let Some((dyn_off, dyn_sz, link_idx)) = sec_dynamic
         && let Some(&(_, SHT_STRTAB, str_off, str_sz, _)) = sections.get(link_idx)
         && let (Ok(so), Ok(ssz)) = (usize::try_from(str_off), usize::try_from(str_sz))
@@ -504,7 +525,7 @@ fn parse_dynamic_libs(
     let mut libs = Vec::new();
     for noff in single_lib_offsets {
         if let Ok(idx) = usize::try_from(noff) {
-            let name = read_cstr(strtab, idx);
+            let name = read_cstr_checked(strtab, idx)?;
             check_strsz(idx, name.len())?;
             if !name.is_empty() {
                 libs.push(name);
@@ -515,7 +536,7 @@ fn parse_dynamic_libs(
     }
     for noff in colon_lib_offsets {
         if let Ok(idx) = usize::try_from(noff) {
-            let raw = read_cstr(strtab, idx);
+            let raw = read_cstr_checked(strtab, idx)?;
             check_strsz(idx, raw.len())?;
             if raw.is_empty() {
                 libs.push(format!("<empty-dt-audit:{}>", noff));
@@ -529,7 +550,7 @@ fn parse_dynamic_libs(
     let mut rpaths = Vec::new();
     for roff in rpath_offsets {
         if let Ok(idx) = usize::try_from(roff) {
-            let raw = read_cstr(strtab, idx);
+            let raw = read_cstr_checked(strtab, idx)?;
             check_strsz(idx, raw.len())?;
             if !raw.is_empty() {
                 rpaths.push(raw);
@@ -539,12 +560,7 @@ fn parse_dynamic_libs(
     Ok((libs, rpaths))
 }
 
-fn vaddr_to_file_slice<'a>(
-    vaddr: u64,
-    opt_len: Option<u64>,
-    loads: &[LoadSegment],
-    data: &'a [u8],
-) -> Option<&'a [u8]> {
+fn vaddr_to_file_offset(vaddr: u64, loads: &[LoadSegment]) -> Option<(usize, usize)> {
     for seg in loads {
         let Some(seg_end) = seg.vaddr.checked_add(seg.filesz) else {
             continue;
@@ -553,23 +569,42 @@ fn vaddr_to_file_slice<'a>(
             let delta = vaddr - seg.vaddr;
             let file_off = seg.offset.checked_add(delta)?;
             let avail = seg.filesz - delta;
-            let len = opt_len.unwrap_or(avail).min(avail).min(16 * 1024 * 1024);
             let o = usize::try_from(file_off).ok()?;
-            let l = usize::try_from(len).ok()?;
-            return o.checked_add(l).and_then(|e| data.get(o..e));
+            let a = usize::try_from(avail).ok()?;
+            return Some((o, a));
         }
     }
     None
 }
 
-fn read_cstr(buf: &[u8], offset: usize) -> String {
+fn vaddr_to_file_slice<'a>(
+    vaddr: u64,
+    opt_len: Option<u64>,
+    loads: &[LoadSegment],
+    data: &'a [u8],
+) -> Option<&'a [u8]> {
+    let (o, avail) = vaddr_to_file_offset(vaddr, loads)?;
+    let len = opt_len
+        .and_then(|l| usize::try_from(l).ok())
+        .unwrap_or(avail)
+        .min(avail)
+        .min(16 * 1024 * 1024);
+    o.checked_add(len).and_then(|e| data.get(o..e))
+}
+
+/// Reads a NUL-terminated ELF string up to `PATH_MAX` (4096 bytes), failing closed instead of
+/// silently truncating oversized or unterminated strings (prevents `deny_needed_libs` bypass!).
+fn read_cstr_checked(buf: &[u8], offset: usize) -> Result<String, String> {
+    const MAX_ELF_STR: usize = 4096;
     let Some(slice) = buf.get(offset..) else {
-        return String::new();
+        return Ok(String::new());
     };
-    let len = slice
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(slice.len())
-        .min(512);
-    String::from_utf8_lossy(&slice[..len]).into_owned()
+    let limit = slice.len().min(MAX_ELF_STR);
+    let Some(pos) = slice[..limit].iter().position(|&b| b == 0) else {
+        return Err(format!(
+            "malformed ELF: string at offset {} lacks NUL terminator within {} bytes",
+            offset, MAX_ELF_STR
+        ));
+    };
+    Ok(String::from_utf8_lossy(&slice[..pos]).into_owned())
 }

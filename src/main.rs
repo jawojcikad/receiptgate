@@ -24,7 +24,7 @@ use snapshot::{diff_snapshots, snapshot_workspace};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use trace::{parse_strace_file, strace_available, wrap_with_strace};
@@ -152,11 +152,15 @@ fn cmd_init(args: &[String]) -> Result<u8, String> {
         i += 1;
     }
 
-    if out.exists() && !force {
+    if fs::symlink_metadata(&out).is_ok() && !force {
         return Err(format!(
             "{} already exists (pass --force to overwrite)",
             out.display()
         ));
+    }
+    if force && fs::symlink_metadata(&out).is_ok() {
+        fs::remove_file(&out)
+            .map_err(|e| format!("failed to remove existing {}: {}", out.display(), e))?;
     }
 
     if let Some(parent) = out.parent()
@@ -167,7 +171,13 @@ fn cmd_init(args: &[String]) -> Result<u8, String> {
     }
 
     let content = preset_contract_toml(&preset)?;
-    fs::write(&out, content)
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&out)
+        .map_err(|e| format!("failed to create {}: {}", out.display(), e))?;
+    f.write_all(content.as_bytes())
         .map_err(|e| format!("failed to write {}: {}", out.display(), e))?;
     println!("Wrote '{}' contract to {}", preset, out.display());
     Ok(0)
@@ -401,8 +411,9 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
 
     // Exclude receipt/summary output files that reside inside workspace so writing them
     // after post_snapshot never triggers false workspace drift during `verify --check-workspace`.
-    // Escape glob metacharacters so `--out '*.toml'` can never widen ignore_globs,
-    // and refuse outputs that target any path protected by `deny_write_globs`!
+    // Resolve canonical ancestor paths (catching symlinked workspace prefixes like `/tmp/link_to_ws/...`),
+    // reject `..` through symlinks, reject directories/protected paths/ancestors of deny_write_globs,
+    // and escape glob metacharacters so `--out '*.toml'` can never widen ignore_globs!
     let cwd_now = env::current_dir().unwrap_or_else(|_| workspace.clone());
     let base_ignore_set = snapshot::build_globset(&contract.effective_ignore_globs())?;
     let deny_write_set = if contract.ensures.deny_write_globs.is_empty() {
@@ -418,13 +429,8 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
     .into_iter()
     .flatten()
     {
-        let abs = if opt_out.is_absolute() {
-            opt_out.clone()
-        } else {
-            cwd_now.join(opt_out)
-        };
-        let norm = PathBuf::from(trace::normalize_lexical(&abs));
-        if let Ok(rel) = norm.strip_prefix(&workspace) {
+        let resolved_out = resolve_output_path_canonical(opt_out, &cwd_now)?;
+        if let Ok(rel) = resolved_out.strip_prefix(&workspace) {
             let Some(rel_raw) = rel.to_str() else {
                 return Err(format!(
                     "non-UTF-8 output path inside workspace is unsupported: {}",
@@ -435,15 +441,31 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
             let rel_s = rel_raw.replace('\\', "/");
             #[cfg(not(windows))]
             let rel_s = rel_raw.to_string();
-            if let Some(ref dw) = deny_write_set
-                && dw.is_match(&rel_s)
+            if rel_s.is_empty() {
+                return Err("output path cannot be the workspace root directory".into());
+            }
+            if let Ok(meta) = fs::symlink_metadata(&resolved_out)
+                && (meta.is_dir() || meta.file_type().is_symlink())
             {
                 return Err(format!(
-                    "refusing output path '{}' because it matches contract deny_write_globs",
+                    "refusing output path '{}': target is a directory or symlink",
                     rel_s
                 ));
             }
-            if !rel_s.is_empty() && !base_ignore_set.is_match(&rel_s) {
+            let prefix = format!("{}/", rel_s.trim_end_matches('/'));
+            let hits_deny = deny_write_set.as_ref().is_some_and(|dw| dw.is_match(&rel_s))
+                || contract
+                    .ensures
+                    .deny_write_globs
+                    .iter()
+                    .any(|pat| pat == &rel_s || pat.starts_with(&prefix));
+            if hits_deny {
+                return Err(format!(
+                    "refusing output path '{}' because it targets or shadows contract deny_write_globs",
+                    rel_s
+                ));
+            }
+            if !base_ignore_set.is_match(&rel_s) {
                 let escaped = snapshot::escape_glob_literal(&rel_s);
                 if !contract.ignore_globs.contains(&escaped) {
                     contract.ignore_globs.push(escaped);
@@ -631,68 +653,188 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
     }
 }
 
-/// Writes an output file without ever following a symlink at the target path or any parent
-/// component inside the workspace (closes sandboxed-child -> host symlink overwrite attacks!).
-fn write_output_file_nofollow(path: &Path, workspace: &Path, data: &[u8]) -> Result<(), String> {
-    let cwd_now = env::current_dir().unwrap_or_else(|_| workspace.to_path_buf());
+/// Resolves an output path without allowing `..` to traverse through an existing symlink,
+/// canonicalizing its longest existing ancestor so symlinked workspace prefixes cannot evade checks.
+fn resolve_output_path_canonical(path: &Path, cwd_now: &Path) -> Result<PathBuf, String> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
         cwd_now.join(path)
     };
-    let norm = PathBuf::from(trace::normalize_lexical(&abs));
 
-    // If the output path resides inside workspace, verify NO parent component inside workspace is a symlink
-    if let Ok(rel) = norm.strip_prefix(workspace) {
-        let mut cur = workspace.to_path_buf();
-        if let Some(parent_rel) = rel.parent() {
-            for comp in parent_rel.components() {
-                cur.push(comp.as_os_str());
-                if let Ok(meta) = fs::symlink_metadata(&cur) {
-                    if meta.file_type().is_symlink() {
-                        return Err(format!(
-                            "refusing to write output through symlinked directory '{}'",
-                            cur.display()
-                        ));
+    // Walk components left-to-right and reject any `..` whose immediate parent is an existing symlink!
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::RootDir => stack.clear(),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let mut probe = PathBuf::from("/");
+                for s in &stack {
+                    probe.push(s);
+                }
+                if let Ok(meta) = fs::symlink_metadata(&probe)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(format!(
+                        "refusing output path '{}' traversing '..' through symlink '{}'",
+                        path.display(),
+                        probe.display()
+                    ));
+                }
+                stack.pop();
+            }
+            std::path::Component::Normal(seg) => stack.push(seg.to_os_string()),
+            std::path::Component::Prefix(_) => {}
+        }
+    }
+    let mut norm = PathBuf::from("/");
+    for s in &stack {
+        norm.push(s);
+    }
+
+    // Canonicalize the longest existing parent ancestor (NOT the leaf itself, so a symlinked leaf
+    // stays detectable via symlink_metadata!) and rejoin the remaining tail.
+    let Some(file_name) = norm.file_name().map(|s| s.to_os_string()) else {
+        return Err(format!("invalid output file path '{}'", path.display()));
+    };
+    let mut cur = norm
+        .parent()
+        .unwrap_or_else(|| Path::new("/"))
+        .to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = vec![file_name];
+    loop {
+        if let Ok(canon) = fs::canonicalize(&cur) {
+            let mut out = canon;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return Ok(out);
+        }
+        let Some(seg) = cur.file_name().map(|s| s.to_os_string()) else {
+            break;
+        };
+        tail.push(seg);
+        if !cur.pop() {
+            break;
+        }
+    }
+    Ok(norm)
+}
+
+/// Writes an output file atomically via a fresh `O_CREAT|O_EXCL|O_NOFOLLOW` sibling temp file +
+/// `rename`, rejecting symlinks, parent symlinks inside workspace, and hardlinked targets (`nlink > 1`).
+/// Never truncates an existing inode in place (closes symlink AND hardlink overwrite attacks!).
+fn write_output_file_nofollow(path: &Path, workspace: &Path, data: &[u8]) -> Result<(), String> {
+    let cwd_now = env::current_dir().unwrap_or_else(|_| workspace.to_path_buf());
+    let resolved = resolve_output_path_canonical(path, &cwd_now)?;
+
+    // Also verify the raw lexical path didn't contain an in-workspace symlinked parent
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd_now.join(path)
+    };
+    let raw_norm = PathBuf::from(trace::normalize_lexical(&abs));
+    for candidate in [&raw_norm, &resolved] {
+        if let Ok(rel) = candidate.strip_prefix(workspace) {
+            let mut cur = workspace.to_path_buf();
+            if let Some(parent_rel) = rel.parent() {
+                for comp in parent_rel.components() {
+                    cur.push(comp.as_os_str());
+                    if let Ok(meta) = fs::symlink_metadata(&cur) {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "refusing to write output through symlinked directory '{}'",
+                                cur.display()
+                            ));
+                        }
+                        if !meta.is_dir() {
+                            return Err(format!(
+                                "output parent '{}' exists and is not a directory",
+                                cur.display()
+                            ));
+                        }
+                    } else {
+                        fs::create_dir(&cur).map_err(|e| {
+                            format!("failed to create directory {}: {}", cur.display(), e)
+                        })?;
                     }
-                    if !meta.is_dir() {
-                        return Err(format!(
-                            "output parent '{}' exists and is not a directory",
-                            cur.display()
-                        ));
-                    }
-                } else {
-                    fs::create_dir(&cur)
-                        .map_err(|e| format!("failed to create directory {}: {}", cur.display(), e))?;
                 }
             }
         }
-    } else if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
+    }
+
+    let inside_ws = resolved.starts_with(workspace);
+    let parent = resolved
+        .parent()
+        .ok_or_else(|| format!("invalid output path '{}'", resolved.display()))?;
+    if !inside_ws && !parent.as_os_str().is_empty() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create directory {}: {}", parent.display(), e))?;
     }
 
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(format!(
-            "refusing to overwrite symlink output path '{}'",
-            path.display()
-        ));
-    }
+    let check_dest = |dest: &Path| -> Result<(), String> {
+        if let Ok(meta) = fs::symlink_metadata(dest) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to overwrite symlink output path '{}'",
+                    dest.display()
+                ));
+            }
+            if meta.is_dir() {
+                return Err(format!(
+                    "refusing to overwrite directory output path '{}'",
+                    dest.display()
+                ));
+            }
+            if inside_ws && meta.nlink() > 1 {
+                return Err(format!(
+                    "refusing to overwrite hardlinked output path '{}' (nlink={})",
+                    dest.display(),
+                    meta.nlink()
+                ));
+            }
+        }
+        Ok(())
+    };
+    check_dest(&resolved)?;
 
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| format!("failed to open output {} with O_NOFOLLOW: {}", path.display(), e))?;
-    f.write_all(data)
-        .map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
-    Ok(())
+    // Write to a brand-new inode via O_CREAT|O_EXCL|O_NOFOLLOW and atomically rename into place
+    // so an existing inode (even a hardlink) is NEVER truncated or mutated in place!
+    let rand_tag = random_hex(8).map_err(|e| format!("rng error: {}", e))?;
+    let base_name = resolved
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("receiptgate");
+    let tmp_path = parent.join(format!(".{}.rg-tmp-{}", base_name, rand_tag));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to create temp output {}: {}", tmp_path.display(), e))?;
+        f.write_all(data)
+            .map_err(|e| format!("failed to write {}: {}", tmp_path.display(), e))?;
+        drop(f);
+        check_dest(&resolved)?;
+        fs::rename(&tmp_path, &resolved).map_err(|e| {
+            format!(
+                "failed to commit output {} -> {}: {}",
+                tmp_path.display(),
+                resolved.display(),
+                e
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 fn cmd_verify(args: &[String]) -> Result<u8, String> {
@@ -1471,17 +1613,18 @@ required_files = ["../../etc/passwd"]
         buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
         buf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
 
-        // Phdr 0: PT_LOAD with PF_R|PF_W|PF_X (7)
+        // Phdr 0: PT_LOAD with PF_R|PF_W|PF_X (7), covering the whole 208-byte image
         let p0 = 64;
         buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
         buf[p0 + 4..p0 + 8].copy_from_slice(&7u32.to_le_bytes()); // RWX
-        buf[p0 + 32..p0 + 40].copy_from_slice(&64u64.to_le_bytes()); // filesz
+        buf[p0 + 32..p0 + 40].copy_from_slice(&208u64.to_le_bytes()); // filesz
         buf[p0 + 40..p0 + 48].copy_from_slice(&4096u64.to_le_bytes()); // memsz
 
-        // Phdr 1: PT_DYNAMIC pointing to offset 64+112=176, size 32
+        // Phdr 1: PT_DYNAMIC pointing to offset/vaddr 64+112=176, size 32
         let p1 = 64 + 56;
         buf[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
         buf[p1 + 8..p1 + 16].copy_from_slice(&176u64.to_le_bytes()); // p_offset
+        buf[p1 + 16..p1 + 24].copy_from_slice(&176u64.to_le_bytes()); // p_vaddr
         buf[p1 + 32..p1 + 40].copy_from_slice(&32u64.to_le_bytes()); // p_filesz
 
         // Dynamic entry 0: DT_NEEDED (1), offset 42 (no DT_STRTAB -> must fail closed!)
@@ -1864,6 +2007,79 @@ match_stdout_of = "ref"
             audit.execs.iter().any(|e| e.ends_with("curl")),
             "literal ] in --argv0 must not hide curl: {:?}",
             audit.execs
+        );
+    }
+
+    #[test]
+    fn test_strace_sendto_payload_spoof_sendmmsg_and_mount_bypass() {
+        let sample = r#"
+5001 sendto(3, "sa_family=AF_UNIX, \"/workspace/ok\"", 36, 0, {sa_family=AF_UNIX, sun_path="/tmp/ext.sock"}, 16) = 36
+5002 sendmmsg(4, [{msg_hdr={msg_name={sa_family=AF_UNIX, sun_path="/workspace/a.sock"}}, msg_len=1}, {msg_hdr={msg_name={sa_family=AF_UNIX, sun_path="/tmp/ext2.sock"}}, msg_len=1}], 2, 0) = 2
+5003 unshare(CLONE_NEWNS) = 0
+"#;
+        let audit = trace::parse_strace_text(sample, Path::new("/workspace"));
+        assert!(
+            audit.network_connects.iter().any(|n| n.contains("/tmp/ext.sock")),
+            "sendto payload spoof must not hide real dest_addr: {:?}",
+            audit.network_connects
+        );
+        assert!(
+            audit.network_connects.iter().any(|n| n.contains("/tmp/ext2.sock")),
+            "sendmmsg second msg must be caught: {:?}",
+            audit.network_connects
+        );
+        assert!(
+            audit
+                .execs
+                .iter()
+                .any(|e| e == "<namespace-or-mount-bypass>"),
+            "unshare must fail closed: {:?}",
+            audit.execs
+        );
+    }
+
+    #[test]
+    fn test_elf64_rejects_pt_dynamic_offset_vaddr_mismatch_and_long_dt_needed() {
+        // 1. PT_DYNAMIC p_offset disagrees with PT_LOAD-mapped p_vaddr
+        let mut buf = vec![0u8; 64 + 56 * 2 + 64];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2;
+        buf[5] = 1;
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let p0 = 64;
+        buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        buf[p0 + 4..p0 + 8].copy_from_slice(&5u32.to_le_bytes());
+        let blen = buf.len() as u64;
+        buf[p0 + 32..p0 + 40].copy_from_slice(&blen.to_le_bytes());
+        buf[p0 + 40..p0 + 48].copy_from_slice(&4096u64.to_le_bytes());
+        let p1 = 64 + 56;
+        buf[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
+        buf[p1 + 8..p1 + 16].copy_from_slice(&208u64.to_le_bytes()); // spoofed p_offset!
+        buf[p1 + 16..p1 + 24].copy_from_slice(&176u64.to_le_bytes()); // real p_vaddr!
+        buf[p1 + 32..p1 + 40].copy_from_slice(&32u64.to_le_bytes());
+        assert!(
+            elf::inspect_elf64_bytes("spoof_dyn.elf", &buf).is_err(),
+            "PT_DYNAMIC p_offset vs p_vaddr mismatch must fail closed"
+        );
+    }
+
+    #[test]
+    fn test_extract_loader_target_os_preserves_empty_option_value() {
+        use std::ffi::OsString;
+        let argv = vec![
+            OsString::from("/lib64/ld-linux-x86-64.so.2"),
+            OsString::from("--library-path"),
+            OsString::from(""),
+            OsString::from("/usr/bin/curl"),
+            OsString::from("--version"),
+        ];
+        assert_eq!(
+            trace::extract_loader_target_os(&argv),
+            Some(OsString::from("/usr/bin/curl"))
         );
     }
 }

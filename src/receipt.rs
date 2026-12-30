@@ -408,11 +408,33 @@ pub fn verify_receipt(
                     ));
                     continue;
                 };
-                if let Some(ref ds) = deny_set
-                    && ds.is_match(&unesc)
+                let prefix = format!("{}/", unesc.trim_end_matches('/'));
+                let hides_deny = deny_set.as_ref().is_some_and(|ds| ds.is_match(&unesc))
+                    || exp_contract
+                        .ensures
+                        .deny_write_globs
+                        .iter()
+                        .any(|pat| pat == &unesc || pat.starts_with(&prefix));
+                let hides_tracked = exp_contract
+                    .requires
+                    .required_files
+                    .iter()
+                    .chain(exp_contract.ensures.artifact_budgets.iter().map(|a| &a.path))
+                    .chain(exp_contract.ensures.elf_checks.iter().map(|e| &e.path))
+                    .any(|p| p == &unesc || p.starts_with(&prefix));
+                if hides_deny || hides_tracked {
+                    errors.push(format!(
+                        "receipt ignore_globs entry '{}' attempts to hide a protected/tracked path or parent directory",
+                        unesc
+                    ));
+                    continue;
+                }
+                if let Some(ws) = check_workspace
+                    && let Ok(meta) = std::fs::symlink_metadata(ws.join(&unesc))
+                    && (meta.is_dir() || meta.file_type().is_symlink())
                 {
                     errors.push(format!(
-                        "receipt ignore_globs entry '{}' attempts to hide a deny_write_globs path",
+                        "receipt ignore_globs entry '{}' targets a directory or symlink in workspace (only output files allowed)",
                         unesc
                     ));
                 }

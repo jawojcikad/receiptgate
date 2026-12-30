@@ -5,13 +5,15 @@ mod linux_x86_64 {
         decode_wait_status, drain_stream_live, timeval_to_ms,
     };
     use crate::trace::{
-        SyscallAudit, compute_audit_sha256, extract_loader_target, is_dynamic_loader_name,
-        is_external_unix_socket, is_external_write_path_opts, resolve_left_to_right,
+        SyscallAudit, compute_audit_sha256, extract_loader_target_os, is_dynamic_loader_name,
+        is_external_unix_socket_os, is_external_write_path_os, is_proc_or_dev_fd_path,
+        resolve_left_to_right_os,
     };
     use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::process::CommandExt;
     use std::path::{Component, Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -32,6 +34,7 @@ mod linux_x86_64 {
     const SYS_SENDMSG: u64 = 46;
     const SYS_BIND: u64 = 49;
     const SYS_LISTEN: u64 = 50;
+    const SYS_CLONE: u64 = 56;
     const SYS_EXECVE: u64 = 59;
     const SYS_TRUNCATE: u64 = 76;
     const SYS_RENAME: u64 = 82;
@@ -48,8 +51,11 @@ mod linux_x86_64 {
     const SYS_LCHOWN: u64 = 94;
     const SYS_UTIME: u64 = 132;
     const SYS_MKNOD: u64 = 133;
+    const SYS_PIVOT_ROOT: u64 = 155;
     const SYS_PRCTL: u64 = 157;
     const PR_SET_DUMPABLE: u64 = 4;
+    const SYS_CHROOT: u64 = 161;
+    const SYS_MOUNT: u64 = 165;
     const SYS_SETXATTR: u64 = 188;
     const SYS_LSETXATTR: u64 = 189;
     const SYS_FSETXATTR: u64 = 190;
@@ -67,14 +73,21 @@ mod linux_x86_64 {
     const SYS_LINKAT: u64 = 265;
     const SYS_SYMLINKAT: u64 = 266;
     const SYS_FCHMODAT: u64 = 268;
+    const SYS_UNSHARE: u64 = 272;
     const SYS_UTIMENSAT: u64 = 280;
     const SYS_SENDMMSG: u64 = 307;
+    const SYS_SETNS: u64 = 308;
     const SYS_RENAMEAT2: u64 = 316;
     const SYS_EXECVEAT: u64 = 322;
     const SYS_IO_URING_SETUP: u64 = 425;
     const SYS_IO_URING_ENTER: u64 = 426;
+    const SYS_MOVE_MOUNT: u64 = 429;
+    const SYS_CLONE3: u64 = 435;
     const SYS_OPENAT2: u64 = 437;
     const SYS_FCHMODAT2: u64 = 452;
+
+    const CLONE_NS_MASK: u64 =
+        (libc::CLONE_NEWNS as u64) | (libc::CLONE_NEWUSER as u64) | (libc::CLONE_NEWNET as u64);
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -175,10 +188,11 @@ mod linux_x86_64 {
 
         if !skip_bwrap_bootstrap {
             total_events += 1;
+            let argv_os: Vec<OsString> = argv.iter().map(OsString::from).collect();
             match fs::read_link(format!("/proc/{}/exe", root_pid)) {
                 Ok(p) => {
                     let root_exe = p.to_string_lossy().into_owned();
-                    record_exec_with_loader(&root_exe, argv, &canonical_root, &mut execs);
+                    record_exec_with_loader(root_pid, &root_exe, &argv_os, false, &mut execs);
                 }
                 Err(_) => {
                     execs.insert("<unreadable-proc-exe>".to_string());
@@ -186,8 +200,14 @@ mod linux_x86_64 {
             }
             // Also record invoked argv[0] so #! scripts (e.g. ./pip3) match deny_exec by basename!
             if !argv[0].is_empty() {
-                let invoked = resolve_left_to_right(&argv[0], &canonical_root, false);
-                execs.insert(invoked);
+                let invoked =
+                    resolve_left_to_right_os(Path::new(&argv[0]), &canonical_root, false, true);
+                let inv_s = invoked.to_string_lossy().into_owned();
+                if is_proc_or_dev_fd_path(&inv_s) {
+                    execs.insert(format!("<unresolvable-fd-exec:{}>", inv_s));
+                } else {
+                    execs.insert(inv_s);
+                }
             }
         }
 
@@ -390,19 +410,13 @@ mod linux_x86_64 {
                                 Ok(exe) => {
                                     let exe_s = exe.to_string_lossy().into_owned();
                                     let cmdline = read_proc_cmdline(tid);
-                                    match fs::read_link(format!("/proc/{}/cwd", tid)) {
-                                        Ok(tid_cwd) => {
-                                            record_exec_with_loader(
-                                                &exe_s, &cmdline, &tid_cwd, &mut execs,
-                                            );
-                                        }
-                                        Err(_) => {
-                                            execs.insert(exe_s.clone());
-                                            if is_dynamic_loader_name(&exe_s) {
-                                                execs.insert("<unreadable-proc-cwd>".to_string());
-                                            }
-                                        }
-                                    }
+                                    record_exec_with_loader(
+                                        tid,
+                                        &exe_s,
+                                        &cmdline,
+                                        skip_bwrap_bootstrap,
+                                        &mut execs,
+                                    );
                                 }
                                 Err(_) => {
                                     execs.insert("<unreadable-proc-exe>".to_string());
@@ -490,28 +504,57 @@ mod linux_x86_64 {
     }
 
     fn record_exec_with_loader(
+        tid: libc::pid_t,
         exe: &str,
-        argv: &[String],
-        cwd: &Path,
+        argv: &[OsString],
+        use_proc_root: bool,
         execs: &mut BTreeSet<String>,
     ) {
         execs.insert(exe.to_string());
-        if is_dynamic_loader_name(exe)
-            && let Some(target) = extract_loader_target(argv)
-        {
-            let resolved = resolve_left_to_right(&target, cwd, false);
-            execs.insert(resolved);
+        if is_dynamic_loader_name(exe) {
+            if let Some(target) = extract_loader_target_os(argv) {
+                match resolve_for_tid(tid, AT_FDCWD_I32, &target) {
+                    Ok(joined) => {
+                        match resolve_tracee_hop_by_hop(tid, &joined, true, use_proc_root) {
+                            TraceeResolution::SafeStdioPipe => {
+                                execs.insert("<unresolvable-fd-exec:stdio>".to_string());
+                            }
+                            TraceeResolution::FailClosed(tag) => {
+                                execs.insert(tag);
+                            }
+                            TraceeResolution::Path(real) => {
+                                let real_s = real.to_string_lossy().into_owned();
+                                if is_proc_or_dev_fd_path(&real_s) {
+                                    execs.insert(format!("<unresolvable-fd-exec:{}>", real_s));
+                                } else {
+                                    execs.insert(real_s);
+                                }
+                            }
+                        }
+                    }
+                    Err(tag) => {
+                        execs.insert(tag);
+                    }
+                }
+            } else if argv.is_empty() {
+                execs.insert("<unreadable-proc-cmdline>".to_string());
+            }
         }
     }
 
-    fn read_proc_cmdline(tid: libc::pid_t) -> Vec<String> {
+    /// Reads `/proc/<tid>/cmdline` preserving BOTH raw non-UTF-8 bytes AND empty arguments (`""`)
+    /// so `--library-path "" /usr/bin/curl` never shifts arguments!
+    fn read_proc_cmdline(tid: libc::pid_t) -> Vec<OsString> {
         let Ok(bytes) = fs::read(format!("/proc/{}/cmdline", tid)) else {
             return Vec::new();
         };
-        bytes
+        if bytes.is_empty() {
+            return Vec::new();
+        }
+        let trimmed = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
+        trimmed
             .split(|&b| b == 0)
-            .filter(|p| !p.is_empty())
-            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .map(|p| OsString::from_vec(p.to_vec()))
             .collect()
     }
 
@@ -553,6 +596,7 @@ mod linux_x86_64 {
         }
 
         let allow_ephemeral_tmp = skip_bwrap_bootstrap;
+        let use_proc_root = skip_bwrap_bootstrap;
 
         match info.nr {
             SYS_EXECVE => {
@@ -560,13 +604,20 @@ mod linux_x86_64 {
                     let mut paths = Vec::new();
                     match resolve_for_tid(tid, AT_FDCWD_I32, &raw) {
                         Ok(joined) => {
-                            if let Some(s) = joined.to_str() {
-                                paths.push(s.to_string());
-                            }
-                            if let TraceeResolution::Path(real) =
-                                resolve_tracee_hop_by_hop(tid, &joined)
-                            {
-                                paths.push(real);
+                            paths.push(joined.to_string_lossy().into_owned());
+                            match resolve_tracee_hop_by_hop(tid, &joined, true, use_proc_root) {
+                                TraceeResolution::SafeStdioPipe => {
+                                    paths.push("<unresolvable-fd-exec:stdio>".to_string());
+                                }
+                                TraceeResolution::FailClosed(tag) => paths.push(tag),
+                                TraceeResolution::Path(real) => {
+                                    let rs = real.to_string_lossy().into_owned();
+                                    if is_proc_or_dev_fd_path(&rs) {
+                                        paths.push(format!("<unresolvable-fd-exec:{}>", rs));
+                                    } else {
+                                        paths.push(rs);
+                                    }
+                                }
                             }
                         }
                         Err(tag) => paths.push(tag),
@@ -589,19 +640,57 @@ mod linux_x86_64 {
                 } else if !raw.is_empty() {
                     match resolve_for_tid(tid, dirfd, &raw) {
                         Ok(joined) => {
-                            if let Some(s) = joined.to_str() {
-                                paths.push(s.to_string());
-                            }
-                            if let TraceeResolution::Path(real) =
-                                resolve_tracee_hop_by_hop(tid, &joined)
-                            {
-                                paths.push(real);
+                            paths.push(joined.to_string_lossy().into_owned());
+                            let follow = (flags & libc::AT_SYMLINK_NOFOLLOW) == 0;
+                            match resolve_tracee_hop_by_hop(tid, &joined, follow, use_proc_root) {
+                                TraceeResolution::SafeStdioPipe => {
+                                    paths.push("<unresolvable-fd-exec:stdio>".to_string());
+                                }
+                                TraceeResolution::FailClosed(tag) => paths.push(tag),
+                                TraceeResolution::Path(real) => {
+                                    let rs = real.to_string_lossy().into_owned();
+                                    if is_proc_or_dev_fd_path(&rs) {
+                                        paths.push(format!("<unresolvable-fd-exec:{}>", rs));
+                                    } else {
+                                        paths.push(rs);
+                                    }
+                                }
                             }
                         }
                         Err(tag) => paths.push(tag),
                     }
                 }
                 pending_exec.insert(tid, paths);
+            }
+            SYS_MOUNT | SYS_MOVE_MOUNT | SYS_PIVOT_ROOT | SYS_CHROOT | SYS_UNSHARE | SYS_SETNS => {
+                // Fail closed: private mount/user/net namespaces or chroot desync tracer path views!
+                *total_events += 1;
+                let tag = "<namespace-or-mount-bypass>".to_string();
+                execs.insert(tag.clone());
+                network_connects.insert(tag.clone());
+                external_writes.insert(tag);
+            }
+            SYS_CLONE if (info.args[0] & CLONE_NS_MASK) != 0 => {
+                *total_events += 1;
+                let tag = "<namespace-or-mount-bypass>".to_string();
+                execs.insert(tag.clone());
+                network_connects.insert(tag.clone());
+                external_writes.insert(tag);
+            }
+            SYS_CLONE3 => {
+                let mut flags_buf = [0u8; 8];
+                let flags = if read_remote_bytes(tid, info.args[0], &mut flags_buf) {
+                    u64::from_ne_bytes(flags_buf)
+                } else {
+                    CLONE_NS_MASK // fail closed if clone_args unreadable
+                };
+                if (flags & CLONE_NS_MASK) != 0 {
+                    *total_events += 1;
+                    let tag = "<namespace-or-mount-bypass>".to_string();
+                    execs.insert(tag.clone());
+                    network_connects.insert(tag.clone());
+                    external_writes.insert(tag);
+                }
             }
             SYS_PRCTL if info.args[0] == PR_SET_DUMPABLE && info.args[1] == 0 => {
                 // Fail closed: dropping dumpable hides /proc/<tid>/{exe,cwd,fd} from the tracer!
@@ -618,9 +707,13 @@ mod linux_x86_64 {
             }
             SYS_CONNECT | SYS_BIND => {
                 *total_events += 1;
-                if let Some(ep) =
-                    read_remote_sockaddr(tid, info.args[1], info.args[2], canonical_root)
-                {
+                if let Some(ep) = read_remote_sockaddr(
+                    tid,
+                    info.args[1],
+                    info.args[2],
+                    canonical_root,
+                    use_proc_root,
+                ) {
                     network_connects.insert(ep);
                 }
             }
@@ -630,9 +723,13 @@ mod linux_x86_64 {
             }
             SYS_SENDTO if info.args[4] != 0 && info.args[5] > 0 => {
                 *total_events += 1;
-                if let Some(ep) =
-                    read_remote_sockaddr(tid, info.args[4], info.args[5], canonical_root)
-                {
+                if let Some(ep) = read_remote_sockaddr(
+                    tid,
+                    info.args[4],
+                    info.args[5],
+                    canonical_root,
+                    use_proc_root,
+                ) {
                     network_connects.insert(ep);
                 }
             }
@@ -641,6 +738,7 @@ mod linux_x86_64 {
                     tid,
                     info.args[1],
                     canonical_root,
+                    use_proc_root,
                     network_connects,
                     total_events,
                 );
@@ -655,7 +753,14 @@ mod linux_x86_64 {
                 let count = info.args[2].min(MAX_SENDMMSG);
                 for idx in 0..count {
                     let elem_ptr = info.args[1].wrapping_add(idx * 64);
-                    inspect_msghdr(tid, elem_ptr, canonical_root, network_connects, total_events);
+                    inspect_msghdr(
+                        tid,
+                        elem_ptr,
+                        canonical_root,
+                        use_proc_root,
+                        network_connects,
+                        total_events,
+                    );
                 }
             }
             SYS_OPEN => {
@@ -664,12 +769,15 @@ mod linux_x86_64 {
                 if is_open_write_flags(flags)
                     && let Some(p) = read_remote_cstr(tid, info.args[0])
                 {
+                    let follow = (flags & libc::O_NOFOLLOW) == 0;
                     check_external_write(
                         tid,
                         AT_FDCWD_I32,
                         &p,
+                        follow,
                         canonical_root,
                         allow_ephemeral_tmp,
+                        use_proc_root,
                         external_writes,
                     );
                 }
@@ -680,12 +788,15 @@ mod linux_x86_64 {
                 if is_open_write_flags(flags)
                     && let Some(p) = read_remote_cstr(tid, info.args[1])
                 {
+                    let follow = (flags & libc::O_NOFOLLOW) == 0;
                     check_external_write(
                         tid,
                         info.args[0] as i32,
                         &p,
+                        follow,
                         canonical_root,
                         allow_ephemeral_tmp,
+                        use_proc_root,
                         external_writes,
                     );
                 }
@@ -701,27 +812,46 @@ mod linux_x86_64 {
                 if is_open_write_flags(flags)
                     && let Some(p) = read_remote_cstr(tid, info.args[1])
                 {
+                    let follow = (flags & libc::O_NOFOLLOW) == 0;
                     check_external_write(
                         tid,
                         info.args[0] as i32,
                         &p,
+                        follow,
                         canonical_root,
                         allow_ephemeral_tmp,
+                        use_proc_root,
                         external_writes,
                     );
                 }
             }
-            SYS_CREAT | SYS_UNLINK | SYS_TRUNCATE | SYS_MKDIR | SYS_RMDIR | SYS_CHMOD
-            | SYS_CHOWN | SYS_LCHOWN | SYS_MKNOD | SYS_SETXATTR | SYS_LSETXATTR
-            | SYS_REMOVEXATTR | SYS_LREMOVEXATTR | SYS_UTIME | SYS_UTIMES => {
+            SYS_CREAT | SYS_TRUNCATE | SYS_MKDIR | SYS_RMDIR | SYS_CHMOD | SYS_CHOWN
+            | SYS_MKNOD | SYS_SETXATTR | SYS_REMOVEXATTR | SYS_UTIME | SYS_UTIMES => {
                 *total_events += 1;
                 if let Some(p) = read_remote_cstr(tid, info.args[0]) {
                     check_external_write(
                         tid,
                         AT_FDCWD_I32,
                         &p,
+                        true,
                         canonical_root,
                         allow_ephemeral_tmp,
+                        use_proc_root,
+                        external_writes,
+                    );
+                }
+            }
+            SYS_UNLINK | SYS_LCHOWN | SYS_LSETXATTR | SYS_LREMOVEXATTR => {
+                *total_events += 1;
+                if let Some(p) = read_remote_cstr(tid, info.args[0]) {
+                    check_external_write(
+                        tid,
+                        AT_FDCWD_I32,
+                        &p,
+                        false,
+                        canonical_root,
+                        allow_ephemeral_tmp,
+                        use_proc_root,
                         external_writes,
                     );
                 }
@@ -736,16 +866,64 @@ mod linux_x86_64 {
                     external_writes,
                 );
             }
-            SYS_UNLINKAT | SYS_MKDIRAT | SYS_MKNODAT | SYS_FCHOWNAT | SYS_FCHMODAT
-            | SYS_FCHMODAT2 | SYS_FUTIMESAT => {
+            SYS_UNLINKAT => {
                 *total_events += 1;
                 if let Some(p) = read_remote_cstr(tid, info.args[1]) {
                     check_external_write(
                         tid,
                         info.args[0] as i32,
                         &p,
+                        false,
                         canonical_root,
                         allow_ephemeral_tmp,
+                        use_proc_root,
+                        external_writes,
+                    );
+                }
+            }
+            SYS_MKDIRAT | SYS_MKNODAT | SYS_FUTIMESAT => {
+                *total_events += 1;
+                if let Some(p) = read_remote_cstr(tid, info.args[1]) {
+                    check_external_write(
+                        tid,
+                        info.args[0] as i32,
+                        &p,
+                        true,
+                        canonical_root,
+                        allow_ephemeral_tmp,
+                        use_proc_root,
+                        external_writes,
+                    );
+                }
+            }
+            SYS_FCHOWNAT => {
+                *total_events += 1;
+                let follow = (info.args[4] as i32 & libc::AT_SYMLINK_NOFOLLOW) == 0;
+                if let Some(p) = read_remote_cstr(tid, info.args[1]) {
+                    check_external_write(
+                        tid,
+                        info.args[0] as i32,
+                        &p,
+                        follow,
+                        canonical_root,
+                        allow_ephemeral_tmp,
+                        use_proc_root,
+                        external_writes,
+                    );
+                }
+            }
+            SYS_FCHMODAT | SYS_FCHMODAT2 => {
+                *total_events += 1;
+                let follow = (info.args[3] as i32 & libc::AT_SYMLINK_NOFOLLOW) == 0;
+                if let Some(p) = read_remote_cstr(tid, info.args[1]) {
+                    check_external_write(
+                        tid,
+                        info.args[0] as i32,
+                        &p,
+                        follow,
+                        canonical_root,
+                        allow_ephemeral_tmp,
+                        use_proc_root,
                         external_writes,
                     );
                 }
@@ -753,13 +931,16 @@ mod linux_x86_64 {
             SYS_UTIMENSAT => {
                 *total_events += 1;
                 if info.args[1] != 0 {
+                    let follow = (info.args[3] as i32 & libc::AT_SYMLINK_NOFOLLOW) == 0;
                     if let Some(p) = read_remote_cstr(tid, info.args[1]) {
                         check_external_write(
                             tid,
                             info.args[0] as i32,
                             &p,
+                            follow,
                             canonical_root,
                             allow_ephemeral_tmp,
+                            use_proc_root,
                             external_writes,
                         );
                     }
@@ -782,8 +963,10 @@ mod linux_x86_64 {
                             tid,
                             AT_FDCWD_I32,
                             &p,
+                            false,
                             canonical_root,
                             allow_ephemeral_tmp,
+                            use_proc_root,
                             external_writes,
                         );
                     }
@@ -796,8 +979,10 @@ mod linux_x86_64 {
                         tid,
                         AT_FDCWD_I32,
                         &p,
+                        false,
                         canonical_root,
                         allow_ephemeral_tmp,
+                        use_proc_root,
                         external_writes,
                     );
                 }
@@ -809,21 +994,25 @@ mod linux_x86_64 {
                         tid,
                         info.args[1] as i32,
                         &p,
+                        false,
                         canonical_root,
                         allow_ephemeral_tmp,
+                        use_proc_root,
                         external_writes,
                     );
                 }
             }
-            SYS_RENAMEAT | SYS_RENAMEAT2 | SYS_LINKAT => {
+            SYS_RENAMEAT | SYS_RENAMEAT2 => {
                 *total_events += 1;
                 if let Some(p1) = read_remote_cstr(tid, info.args[1]) {
                     check_external_write(
                         tid,
                         info.args[0] as i32,
                         &p1,
+                        false,
                         canonical_root,
                         allow_ephemeral_tmp,
+                        use_proc_root,
                         external_writes,
                     );
                 }
@@ -832,8 +1021,38 @@ mod linux_x86_64 {
                         tid,
                         info.args[2] as i32,
                         &p2,
+                        false,
                         canonical_root,
                         allow_ephemeral_tmp,
+                        use_proc_root,
+                        external_writes,
+                    );
+                }
+            }
+            SYS_LINKAT => {
+                *total_events += 1;
+                let follow_src = (info.args[4] as i32 & libc::AT_SYMLINK_FOLLOW) != 0;
+                if let Some(p1) = read_remote_cstr(tid, info.args[1]) {
+                    check_external_write(
+                        tid,
+                        info.args[0] as i32,
+                        &p1,
+                        follow_src,
+                        canonical_root,
+                        allow_ephemeral_tmp,
+                        use_proc_root,
+                        external_writes,
+                    );
+                }
+                if let Some(p2) = read_remote_cstr(tid, info.args[3]) {
+                    check_external_write(
+                        tid,
+                        info.args[2] as i32,
+                        &p2,
+                        false,
+                        canonical_root,
+                        allow_ephemeral_tmp,
+                        use_proc_root,
                         external_writes,
                     );
                 }
@@ -846,6 +1065,7 @@ mod linux_x86_64 {
         tid: libc::pid_t,
         msg_ptr: u64,
         canonical_root: &Path,
+        use_proc_root: bool,
         network_connects: &mut BTreeSet<String>,
         total_events: &mut usize,
     ) {
@@ -855,7 +1075,9 @@ mod linux_x86_64 {
             let name_len = u32::from_ne_bytes(hdr[8..12].try_into().unwrap()) as u64;
             if name_ptr != 0 && name_len > 0 {
                 *total_events += 1;
-                if let Some(ep) = read_remote_sockaddr(tid, name_ptr, name_len, canonical_root) {
+                if let Some(ep) =
+                    read_remote_sockaddr(tid, name_ptr, name_len, canonical_root, use_proc_root)
+                {
                     network_connects.insert(ep);
                 }
             }
@@ -878,12 +1100,12 @@ mod linux_x86_64 {
     ) {
         match fs::read_link(format!("/proc/{}/fd/{}", tid, fd)) {
             Ok(target) => {
-                let t_str = target.to_string_lossy();
-                if t_str.starts_with("pipe:[") || t_str.starts_with("socket:[") {
+                let t_bytes = target.as_os_str().as_bytes();
+                if t_bytes.starts_with(b"pipe:[") || t_bytes.starts_with(b"socket:[") {
                     return;
                 }
-                if is_external_write_path_opts(&t_str, canonical_root, allow_ephemeral_tmp) {
-                    external_writes.insert(t_str.into_owned());
+                if is_external_write_path_os(&target, canonical_root, allow_ephemeral_tmp) {
+                    external_writes.insert(target.to_string_lossy().into_owned());
                 }
             }
             Err(_) => {
@@ -895,15 +1117,19 @@ mod linux_x86_64 {
 
     enum TraceeResolution {
         SafeStdioPipe,
-        Path(String),
+        FailClosed(String),
+        Path(PathBuf),
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_external_write(
         tid: libc::pid_t,
         dirfd: i32,
-        raw_path: &str,
+        raw_path: &OsStr,
+        follow_final: bool,
         canonical_root: &Path,
         allow_ephemeral_tmp: bool,
+        use_proc_root: bool,
         external_writes: &mut BTreeSet<String>,
     ) {
         let joined = match resolve_for_tid(tid, dirfd, raw_path) {
@@ -913,20 +1139,28 @@ mod linux_x86_64 {
                 return;
             }
         };
-        match resolve_tracee_hop_by_hop(tid, &joined) {
+        match resolve_tracee_hop_by_hop(tid, &joined, follow_final, use_proc_root) {
             TraceeResolution::SafeStdioPipe => {}
+            TraceeResolution::FailClosed(tag) => {
+                external_writes.insert(tag);
+            }
             TraceeResolution::Path(real_path) => {
-                if is_external_write_path_opts(&real_path, canonical_root, allow_ephemeral_tmp) {
-                    external_writes.insert(real_path);
+                if is_external_write_path_os(&real_path, canonical_root, allow_ephemeral_tmp) {
+                    external_writes.insert(real_path.to_string_lossy().into_owned());
                 }
             }
         }
     }
 
-    /// Strict left-to-right `path_resolution(7)` walker in the TRACEE's `/proc/<tid>` context.
-    /// Never collapses `..` lexically before expanding preceding symlinks, and fails closed
-    /// on unreadable `/proc/<tid>/fd/*` entries.
-    fn resolve_tracee_hop_by_hop(tid: libc::pid_t, start_path: &Path) -> TraceeResolution {
+    /// Strict left-to-right `path_resolution(7)` walker on raw `OsStr` bytes in the TRACEE's
+    /// `/proc/<tid>` context (including `/proc/<tid>/root` when sandboxed, `/proc/<tid>/cwd`,
+    /// `/proc/<tid>/exe`, `/proc/<tid>/fd/<n>`, and `follow_final` semantics).
+    fn resolve_tracee_hop_by_hop(
+        tid: libc::pid_t,
+        start_path: &Path,
+        follow_final: bool,
+        use_proc_root: bool,
+    ) -> TraceeResolution {
         let mut pending: VecDeque<OsString> = VecDeque::new();
         for comp in start_path.components() {
             match comp {
@@ -945,6 +1179,20 @@ mod linux_x86_64 {
                 pb.push(p);
             }
             pb
+        };
+
+        let prepend_path = |pending: &mut VecDeque<OsString>, target: &Path| {
+            let mut target_comps: Vec<OsString> = Vec::new();
+            for tc in target.components() {
+                match tc {
+                    Component::Normal(s) => target_comps.push(s.to_os_string()),
+                    Component::ParentDir => target_comps.push(OsString::from("..")),
+                    _ => {}
+                }
+            }
+            for tc in target_comps.into_iter().rev() {
+                pending.push_front(tc);
+            }
         };
 
         while let Some(comp) = pending.pop_front() {
@@ -987,16 +1235,38 @@ mod linux_x86_64 {
                 continue;
             }
 
-            // Strip /proc/<pid>/root
+            // Expand /proc/<pid>/{root,cwd,exe} in kernel context!
             if resolved.len() == 3
                 && resolved[0] == "proc"
-                && resolved[2] == "root"
                 && resolved[1]
                     .to_str()
                     .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
             {
-                resolved.clear();
-                continue;
+                if resolved[2] == "root" {
+                    resolved.clear();
+                    continue;
+                }
+                if resolved[2] == "cwd" || resolved[2] == "exe" {
+                    let target_pid = resolved[1].to_string_lossy().into_owned();
+                    let kind = resolved[2].to_string_lossy().into_owned();
+                    match fs::read_link(format!("/proc/{}/{}", target_pid, kind)) {
+                        Ok(link_target) => {
+                            hops += 1;
+                            if hops > 40 {
+                                return TraceeResolution::FailClosed("<symlink-loop>".to_string());
+                            }
+                            resolved.clear();
+                            prepend_path(&mut pending, &link_target);
+                            continue;
+                        }
+                        Err(_) => {
+                            return TraceeResolution::FailClosed(format!(
+                                "<unreadable-proc-{}:/proc/{}/{}>",
+                                kind, target_pid, kind
+                            ));
+                        }
+                    }
+                }
             }
 
             // Resolve /proc/<pid>/fd/<n> directly in kernel context
@@ -1011,36 +1281,27 @@ mod linux_x86_64 {
                 let fd_str = resolved[3].to_string_lossy().into_owned();
                 match fs::read_link(format!("/proc/{}/fd/{}", target_pid, fd_str)) {
                     Ok(link_target) => {
-                        let lt = link_target.to_string_lossy();
+                        let lt_bytes = link_target.as_os_str().as_bytes();
                         if pending.is_empty()
                             && matches!(fd_str.as_str(), "0" | "1" | "2")
-                            && (lt.starts_with("pipe:[") || lt.starts_with("socket:["))
+                            && (lt_bytes.starts_with(b"pipe:[")
+                                || lt_bytes.starts_with(b"socket:["))
                         {
                             return TraceeResolution::SafeStdioPipe;
                         }
                         if !link_target.is_absolute() {
-                            return TraceeResolution::Path(lt.into_owned());
+                            return TraceeResolution::Path(link_target);
                         }
                         hops += 1;
                         if hops > 40 {
-                            return TraceeResolution::Path("<symlink-loop>".to_string());
+                            return TraceeResolution::FailClosed("<symlink-loop>".to_string());
                         }
                         resolved.clear();
-                        let mut target_comps: Vec<OsString> = Vec::new();
-                        for tc in link_target.components() {
-                            match tc {
-                                Component::Normal(s) => target_comps.push(s.to_os_string()),
-                                Component::ParentDir => target_comps.push(OsString::from("..")),
-                                _ => {}
-                            }
-                        }
-                        for tc in target_comps.into_iter().rev() {
-                            pending.push_front(tc);
-                        }
+                        prepend_path(&mut pending, &link_target);
                         continue;
                     }
                     Err(_) => {
-                        return TraceeResolution::Path(format!(
+                        return TraceeResolution::FailClosed(format!(
                             "<unreadable-proc-fd:/proc/{}/fd/{}>",
                             target_pid, fd_str
                         ));
@@ -1053,49 +1314,50 @@ mod linux_x86_64 {
                 continue;
             }
 
-            let cur_path = build_path(&resolved);
-            if let Ok(meta) = fs::symlink_metadata(&cur_path)
-                && meta.file_type().is_symlink()
-            {
-                hops += 1;
-                if hops > 40 {
-                    return TraceeResolution::Path("<symlink-loop>".to_string());
-                }
-                match fs::read_link(&cur_path) {
-                    Ok(target) => {
-                        resolved.pop();
-                        if target.is_absolute() {
-                            resolved.clear();
-                        }
-                        let mut target_comps: Vec<OsString> = Vec::new();
-                        for tc in target.components() {
-                            match tc {
-                                Component::Normal(s) => target_comps.push(s.to_os_string()),
-                                Component::ParentDir => target_comps.push(OsString::from("..")),
-                                _ => {}
-                            }
-                        }
-                        for tc in target_comps.into_iter().rev() {
-                            pending.push_front(tc);
-                        }
+            if follow_final || !pending.is_empty() {
+                let cur_path = build_path(&resolved);
+                let probe_path = if use_proc_root {
+                    let mut p = PathBuf::from(format!("/proc/{}/root", tid));
+                    for part in &resolved {
+                        p.push(part);
                     }
-                    Err(_) => {
-                        return TraceeResolution::Path(format!(
-                            "<unreadable-symlink:{}>",
-                            cur_path.display()
-                        ));
+                    p
+                } else {
+                    cur_path.clone()
+                };
+                if let Ok(meta) = fs::symlink_metadata(&probe_path)
+                    && meta.file_type().is_symlink()
+                {
+                    hops += 1;
+                    if hops > 40 {
+                        return TraceeResolution::FailClosed("<symlink-loop>".to_string());
+                    }
+                    match fs::read_link(&probe_path) {
+                        Ok(target) => {
+                            resolved.pop();
+                            if target.is_absolute() {
+                                resolved.clear();
+                            }
+                            prepend_path(&mut pending, &target);
+                        }
+                        Err(_) => {
+                            return TraceeResolution::FailClosed(format!(
+                                "<unreadable-symlink:{}>",
+                                cur_path.display()
+                            ));
+                        }
                     }
                 }
             }
         }
 
-        TraceeResolution::Path(build_path(&resolved).to_string_lossy().into_owned())
+        TraceeResolution::Path(build_path(&resolved))
     }
 
-    /// Joins `raw_path` with tracee's cwd or dirfd WITHOUT premature `normalize_lexical`,
-    /// failing closed if `/proc/<tid>/{cwd,fd}` is unreadable (e.g. non-dumpable tracee).
-    fn resolve_for_tid(tid: libc::pid_t, dirfd: i32, raw_path: &str) -> Result<PathBuf, String> {
-        if raw_path.starts_with('/') {
+    /// Joins `raw_path` with tracee's cwd or dirfd on raw `OsStr` bytes WITHOUT premature
+    /// `normalize_lexical`, failing closed if `/proc/<tid>/{cwd,fd}` is unreadable.
+    fn resolve_for_tid(tid: libc::pid_t, dirfd: i32, raw_path: &OsStr) -> Result<PathBuf, String> {
+        if raw_path.as_bytes().first() == Some(&b'/') {
             return Ok(PathBuf::from(raw_path));
         }
         let base: PathBuf = if dirfd == AT_FDCWD_I32 {
@@ -1143,7 +1405,7 @@ mod linux_x86_64 {
         true
     }
 
-    fn read_remote_cstr(tid: libc::pid_t, addr: u64) -> Option<String> {
+    fn read_remote_cstr(tid: libc::pid_t, addr: u64) -> Option<OsString> {
         if addr == 0 {
             return None;
         }
@@ -1166,7 +1428,7 @@ mod linux_x86_64 {
                 let slice = &chunk[..n as usize];
                 if let Some(pos) = slice.iter().position(|&b| b == 0) {
                     collected.extend_from_slice(&slice[..pos]);
-                    return Some(String::from_utf8_lossy(&collected).into_owned());
+                    return Some(OsString::from_vec(collected));
                 }
                 collected.extend_from_slice(slice);
                 offset += n as usize;
@@ -1177,7 +1439,7 @@ mod linux_x86_64 {
                 }
                 if let Some(pos) = word_buf.iter().position(|&b| b == 0) {
                     collected.extend_from_slice(&word_buf[..pos]);
-                    return Some(String::from_utf8_lossy(&collected).into_owned());
+                    return Some(OsString::from_vec(collected));
                 }
                 collected.extend_from_slice(&word_buf);
                 offset += 8;
@@ -1186,7 +1448,7 @@ mod linux_x86_64 {
         if collected.is_empty() {
             None
         } else {
-            Some(String::from_utf8_lossy(&collected).into_owned())
+            Some(OsString::from_vec(collected))
         }
     }
 
@@ -1195,6 +1457,7 @@ mod linux_x86_64 {
         addr: u64,
         len: u64,
         canonical_root: &Path,
+        use_proc_root: bool,
     ) -> Option<String> {
         if addr == 0 || len < 2 {
             return None;
@@ -1217,38 +1480,39 @@ mod linux_x86_64 {
             Some(format!("AF_INET6:{}:{}", ip, port))
         } else if family == libc::AF_UNIX && read_len > 2 {
             let path_bytes = &buf[2..read_len];
-            let sun = if path_bytes[0] == 0 {
-                // Abstract Unix socket
+            if path_bytes[0] == 0 {
                 let end = path_bytes[1..]
                     .iter()
                     .position(|&b| b == 0)
                     .unwrap_or(path_bytes.len() - 1);
-                format!("@{}", String::from_utf8_lossy(&path_bytes[1..1 + end]))
-            } else {
-                let end = path_bytes
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(path_bytes.len());
-                String::from_utf8_lossy(&path_bytes[..end]).into_owned()
-            };
-            if sun.is_empty() || sun == "/var/run/nscd/socket" {
-                None
-            } else if sun.starts_with('@') || sun.starts_with('\0') {
-                Some(format!("AF_UNIX:{}", sun))
-            } else {
-                match resolve_for_tid(tid, AT_FDCWD_I32, &sun) {
-                    Ok(joined) => match resolve_tracee_hop_by_hop(tid, &joined) {
-                        TraceeResolution::SafeStdioPipe => None,
-                        TraceeResolution::Path(real) => {
-                            if is_external_unix_socket(&real, canonical_root) {
-                                Some(format!("AF_UNIX:{}", real))
-                            } else {
-                                None
-                            }
-                        }
-                    },
-                    Err(tag) => Some(format!("AF_UNIX:{}", tag)),
+                if end == 0 {
+                    return None;
                 }
+                let sun = format!("@{}", String::from_utf8_lossy(&path_bytes[1..1 + end]));
+                return Some(format!("AF_UNIX:{}", sun));
+            }
+            let end = path_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(path_bytes.len());
+            let raw_bytes = &path_bytes[..end];
+            if raw_bytes.is_empty() || raw_bytes == b"/var/run/nscd/socket" {
+                return None;
+            }
+            let sun_os = OsString::from_vec(raw_bytes.to_vec());
+            match resolve_for_tid(tid, AT_FDCWD_I32, &sun_os) {
+                Ok(joined) => match resolve_tracee_hop_by_hop(tid, &joined, true, use_proc_root) {
+                    TraceeResolution::SafeStdioPipe => None,
+                    TraceeResolution::FailClosed(tag) => Some(format!("AF_UNIX:{}", tag)),
+                    TraceeResolution::Path(real) => {
+                        if is_external_unix_socket_os(&real, canonical_root) {
+                            Some(format!("AF_UNIX:{}", real.to_string_lossy()))
+                        } else {
+                            None
+                        }
+                    }
+                },
+                Err(tag) => Some(format!("AF_UNIX:{}", tag)),
             }
         } else if family == libc::AF_PACKET {
             Some("AF_PACKET".to_string())

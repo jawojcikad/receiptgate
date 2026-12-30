@@ -186,50 +186,58 @@ pub fn wrap_with_bwrap(
         }
     }
 
-    // 5. Protect `<workspace>/.git` (never mount onto a symlink; protect canonical target if reachable)
+    // 5. Protect `<workspace>/.git` (handles dir, worktree/submodule regular file, and symlink safely)
     let git_dir = workspace.join(".git");
     if !spec.allow_git_write
         && let Ok(git_meta) = std::fs::symlink_metadata(&git_dir)
     {
-        let protect_git_dir = if git_meta.is_dir() {
-            Some(git_dir.clone())
-        } else if git_meta.file_type().is_symlink() {
-            std::fs::canonicalize(&git_dir).ok().filter(|canon| {
-                canon.is_dir()
-                    && (canon.starts_with(workspace)
-                        || all_ro_paths.iter().any(|r| canon.starts_with(r)))
-            })
-        } else {
-            None
-        };
-        if let Some(target_git) = protect_git_dir {
-            let git_str = target_git.to_string_lossy().into_owned();
+        if git_meta.is_file() {
+            // Git worktrees and submodules use a regular `.git` file (`gitdir: ...`)
+            let git_str = git_dir.to_string_lossy().into_owned();
             cmd.push("--ro-bind".to_string());
             cmd.push(git_str.clone());
             cmd.push(git_str);
-            for secret_file in ["config", "FETCH_HEAD"] {
-                let f = target_git.join(secret_file);
-                if let Ok(m) = std::fs::symlink_metadata(&f)
-                    && m.is_file()
-                {
-                    let f_str = f.to_string_lossy().into_owned();
-                    if !masked_paths.contains(&f_str) {
-                        cmd.push("--ro-bind".to_string());
-                        cmd.push("/dev/null".to_string());
-                        cmd.push(f_str.clone());
-                        masked_paths.push(f_str);
+        } else {
+            let protect_git_dir = if git_meta.is_dir() {
+                Some(git_dir.clone())
+            } else if git_meta.file_type().is_symlink() {
+                std::fs::canonicalize(&git_dir).ok().filter(|canon| {
+                    canon.is_dir()
+                        && (canon.starts_with(workspace)
+                            || all_ro_paths.iter().any(|r| canon.starts_with(r)))
+                })
+            } else {
+                None
+            };
+            if let Some(target_git) = protect_git_dir {
+                let git_str = target_git.to_string_lossy().into_owned();
+                cmd.push("--ro-bind".to_string());
+                cmd.push(git_str.clone());
+                cmd.push(git_str);
+                for secret_file in ["config", "FETCH_HEAD"] {
+                    let f = target_git.join(secret_file);
+                    if let Ok(m) = std::fs::symlink_metadata(&f)
+                        && m.is_file()
+                    {
+                        let f_str = f.to_string_lossy().into_owned();
+                        if !masked_paths.contains(&f_str) {
+                            cmd.push("--ro-bind".to_string());
+                            cmd.push("/dev/null".to_string());
+                            cmd.push(f_str.clone());
+                            masked_paths.push(f_str);
+                        }
                     }
                 }
-            }
-            let git_logs = target_git.join("logs");
-            if let Ok(m) = std::fs::symlink_metadata(&git_logs)
-                && m.is_dir()
-            {
-                let l_str = git_logs.to_string_lossy().into_owned();
-                if !masked_paths.contains(&l_str) {
-                    cmd.push("--tmpfs".to_string());
-                    cmd.push(l_str.clone());
-                    masked_paths.push(l_str);
+                let git_logs = target_git.join("logs");
+                if let Ok(m) = std::fs::symlink_metadata(&git_logs)
+                    && m.is_dir()
+                {
+                    let l_str = git_logs.to_string_lossy().into_owned();
+                    if !masked_paths.contains(&l_str) {
+                        cmd.push("--tmpfs".to_string());
+                        cmd.push(l_str.clone());
+                        masked_paths.push(l_str);
+                    }
                 }
             }
         }

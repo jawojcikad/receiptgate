@@ -199,7 +199,7 @@ runs:
           echo "${EOF_DELIM}"
         } >> "$GITHUB_OUTPUT"
 
-        if [ -f "$RG_OUT" ]; then
+        if { [ "$RC" -eq 0 ] || [ "$RC" -eq 2 ]; } && [ -f "$RG_OUT" ] && [ ! -L "$RG_OUT" ]; then
           {
             echo "receipt-path<<${EOF_DELIM}"
             echo "${RG_OUT}"
@@ -247,7 +247,7 @@ runs:
         fi
         MARKER="<!-- receiptgate-pr-proof:${RG_COMMENT_ID} -->"
         EXISTING_ID=$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
-          | jq -r --arg m "$MARKER" '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains($m))) | .id' \
+          | jq -r --arg m "$MARKER" '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | startswith($m))) | .id' \
           | head -n 1 || true)
         UPDATED="false"
         if [ -n "$EXISTING_ID" ]; then

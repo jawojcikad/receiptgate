@@ -1034,7 +1034,7 @@ max_peak_rss_kb = 1048576 # 1 GiB
 
 [ensures]
 allow_exit_codes = [0]
-deny_write_globs = [".github/**", ".git/hooks/**", ".git/config", ".env", ".env.*", "**/.env", "**/.env.*", "receiptgate.toml"]
+deny_write_globs = [".github/**", ".git", ".git/hooks/**", ".git/config", ".env", ".env.*", "**/.env", "**/.env.*", "receiptgate.toml"]
 deny_network = true
 deny_exec = ["curl", "wget", "nc", "ncat", "ssh", "scp"]
 deny_external_writes = true
@@ -1055,7 +1055,7 @@ max_peak_rss_kb = 2097152 # 2 GiB
 
 [ensures]
 allow_exit_codes = [0]
-deny_write_globs = [".github/**", ".git/hooks/**", ".git/config", "receiptgate.toml"]
+deny_write_globs = [".github/**", ".git", ".git/hooks/**", ".git/config", "receiptgate.toml"]
 deny_network = true
 deny_exec = ["curl", "wget", "nc"]
 "#;
@@ -1077,7 +1077,7 @@ max_peak_rss_kb = 262144 # 256 MiB
 
 [ensures]
 allow_exit_codes = [0]
-deny_write_globs = [".github/**", ".git/hooks/**", ".git/config", ".env", ".env.*", "**/.env", "**/.env.*", "receiptgate.toml"]
+deny_write_globs = [".github/**", ".git", ".git/hooks/**", ".git/config", ".env", ".env.*", "**/.env", "**/.env.*", "receiptgate.toml"]
 deny_network = true
 deny_exec = ["curl", "wget", "nc", "ncat", "ssh", "scp"]
 deny_external_writes = true
