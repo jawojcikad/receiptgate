@@ -142,11 +142,13 @@ pub fn default_ignore_globs() -> Vec<String> {
     ]
 }
 
-/// Escapes glob metacharacters so a literal relative path cannot act as a wildcard in `GlobSet`.
+/// Escapes glob metacharacters (including `\` on Unix) so a literal relative path cannot act as a wildcard in `GlobSet`.
 pub fn escape_glob_literal(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 8);
     for ch in raw.chars() {
-        if matches!(ch, '*' | '?' | '[' | ']' | '{' | '}') {
+        if ch == '\\' {
+            out.push_str("\\\\");
+        } else if matches!(ch, '*' | '?' | '[' | ']' | '{' | '}') {
             out.push('[');
             out.push(ch);
             out.push(']');
@@ -158,38 +160,52 @@ pub fn escape_glob_literal(raw: &str) -> String {
 }
 
 /// Returns true iff `pat` is an unambiguous literal relative path produced by `escape_glob_literal`
-/// (i.e. contains no unescaped wildcards or character classes and no path traversal).
+/// (i.e. contains no unescaped wildcards, escapes, or character classes and no path traversal).
+#[cfg(test)]
 pub fn is_escaped_literal_glob(pat: &str) -> bool {
+    unescape_literal_glob(pat).is_some()
+}
+
+/// Unescapes a pattern produced by `escape_glob_literal`, returning `None` if it contains
+/// any unescaped wildcard, character class, bare backslash, NUL, or path traversal.
+pub fn unescape_literal_glob(pat: &str) -> Option<String> {
     if pat.is_empty() || pat.starts_with('/') {
-        return false;
+        return None;
     }
     let mut unescaped = String::with_capacity(pat.len());
     let mut chars = pat.chars();
     while let Some(ch) = chars.next() {
         match ch {
-            '*' | '?' | '{' | '}' | ']' => return false,
+            '*' | '?' | '{' | '}' | ']' => return None,
+            '\\' => {
+                if chars.next() != Some('\\') {
+                    return None;
+                }
+                unescaped.push('\\');
+            }
             '[' => {
-                let Some(inner) = chars.next() else {
-                    return false;
-                };
+                let inner = chars.next()?;
                 if !matches!(inner, '*' | '?' | '[' | ']' | '{' | '}') {
-                    return false;
+                    return None;
                 }
                 if chars.next() != Some(']') {
-                    return false;
+                    return None;
                 }
                 unescaped.push(inner);
             }
             other => unescaped.push(other),
         }
     }
-    // Reject `..` components or NUL
     if unescaped.contains('\0') {
-        return false;
+        return None;
     }
-    !Path::new(&unescaped)
+    if Path::new(&unescaped)
         .components()
         .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return None;
+    }
+    Some(unescaped)
 }
 
 pub fn build_globset(patterns: &[String]) -> Result<GlobSet, String> {
@@ -259,11 +275,27 @@ fn walk_dir(
                 ),
             ));
         };
+        #[cfg(windows)]
         let rel_str = rel_raw.replace('\\', "/");
+        #[cfg(not(windows))]
+        let rel_str = rel_raw.to_string();
 
         if ignores.is_match(&rel_str) {
             continue;
         }
+
+        let insert_unique = |map: &mut BTreeMap<String, FileEntry>,
+                             key: String,
+                             entry: FileEntry|
+         -> io::Result<()> {
+            if map.insert(key.clone(), entry).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duplicate canonical workspace path collision: '{}'", key),
+                ));
+            }
+            Ok(())
+        };
 
         let meta = fs::symlink_metadata(&path)?;
         let ft = meta.file_type();
@@ -280,7 +312,8 @@ fn walk_dir(
                 ));
             };
             let hash = sha256_bytes(target_str.as_bytes());
-            out.insert(
+            insert_unique(
+                out,
                 rel_str,
                 FileEntry {
                     kind: "L".to_string(),
@@ -288,13 +321,14 @@ fn walk_dir(
                     bytes: target_str.len() as u64,
                     executable: false,
                 },
-            );
+            )?;
         } else if ft.is_dir() {
             let before_len = out.len();
             walk_dir(root, &path, ignores, out)?;
             // Record empty directories so creating/deleting them is visible in Merkle diff & globs
             if out.len() == before_len {
-                out.insert(
+                insert_unique(
+                    out,
                     rel_str,
                     FileEntry {
                         kind: "D".to_string(),
@@ -302,12 +336,13 @@ fn walk_dir(
                         bytes: 0,
                         executable: false,
                     },
-                );
+                )?;
             }
         } else if ft.is_file() {
             let hash = sha256_file(&path)?;
             let mode = meta.permissions().mode();
-            out.insert(
+            insert_unique(
+                out,
                 rel_str,
                 FileEntry {
                     kind: "F".to_string(),
@@ -315,7 +350,7 @@ fn walk_dir(
                     bytes: meta.len(),
                     executable: (mode & 0o111) != 0,
                 },
-            );
+            )?;
         } else {
             // Hash special file types (FIFO, Unix socket, char/block device) WITHOUT opening them
             let kind = if ft.is_fifo() {
@@ -330,7 +365,8 @@ fn walk_dir(
                 "?"
             };
             let desc = format!("special:{}:{:o}", kind, meta.permissions().mode());
-            out.insert(
+            insert_unique(
+                out,
                 rel_str,
                 FileEntry {
                     kind: kind.to_string(),
@@ -338,7 +374,7 @@ fn walk_dir(
                     bytes: 0,
                     executable: false,
                 },
-            );
+            )?;
         }
     }
     Ok(())
@@ -388,9 +424,22 @@ pub fn diff_snapshots(before: &TreeSnapshot, after: &TreeSnapshot) -> TreeDiff {
     let mut deleted = Vec::new();
     let mut total_changed_bytes: u64 = 0;
 
+    let has_descendant = |files: &BTreeMap<String, FileEntry>, dir: &str| -> bool {
+        let prefix = format!("{}/", dir);
+        files
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&prefix))
+    };
+
     for (path, after_entry) in &after.files {
         match before.files.get(path) {
             None => {
+                // If an existing directory merely became empty because its files were deleted,
+                // do not report the directory itself as newly added.
+                if after_entry.kind == "D" && has_descendant(&before.files, path) {
+                    continue;
+                }
                 total_changed_bytes = total_changed_bytes.saturating_add(after_entry.bytes.max(1));
                 added.push(AddedOrDeletedFile {
                     path: path.clone(),
@@ -416,6 +465,11 @@ pub fn diff_snapshots(before: &TreeSnapshot, after: &TreeSnapshot) -> TreeDiff {
 
     for (path, before_entry) in &before.files {
         if !after.files.contains_key(path) {
+            // If a previously empty directory now contains newly added files,
+            // do not report the directory as deleted.
+            if before_entry.kind == "D" && has_descendant(&after.files, path) {
+                continue;
+            }
             total_changed_bytes = total_changed_bytes.saturating_add(before_entry.bytes.max(1));
             deleted.push(AddedOrDeletedFile {
                 path: path.clone(),

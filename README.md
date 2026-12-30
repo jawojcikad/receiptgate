@@ -157,7 +157,8 @@ Exit codes are CI-native: `0` = `PASS` / verified / reproduced, `2` = gate viola
 ## Security & Threat Model
 
 * **Use `--isolate` for untrusted code:** `--trace` alone (native `ptrace` or `strace`) is an **audit** layer that detects violations and fails the gate; `--isolate` (`bwrap` mount/network/PID/IPC/UTS namespaces + `--clearenv` + automatic masking of `.receiptgate/`, `--sign-key`, and `sandbox.mask_files`) **prevents** host modification, network egress, and secret reads at the Linux kernel boundary.
-* **Defense-in-depth:** Combine `--isolate --trace` for both kernel-enforced containment and syscall auditing inside the sandbox.
+* **Defense-in-depth:** Combine `--isolate --trace` for both kernel-enforced containment and syscall auditing inside the sandbox. Note that `--trace` alone is an entry-time inspection audit (not a `seccomp-unotify` blocker), so multithreaded path TOCTOU races require `--isolate` for hard containment.
+* **PID namespace nuance:** Under `--isolate`, `bwrap --unshare-pid --as-pid-1` preserves exact `wait4` RSS/CPU accounting while isolating PIDs; per Linux kernel semantics, PID 1 ignores unhandled self-sent signals (host timeout `SIGKILL` still terminates the process group).
 * **Fail-closed defaults:**
   * `verify` exits `2` on `verdict = "FAIL"` unless `--allow-fail` is explicitly passed.
   * `replay` refuses to execute any receipt without `--pubkey <path>` verification (unless `--unsafe-allow-unsigned` is explicitly passed).

@@ -156,6 +156,17 @@ pub fn wrap_with_bwrap(
         }
     }
 
+    // Track ALL mounted read-only roots (system RO mounts + user ro_binds) so symlink/key masking
+    // covers targets reachable through `/etc`, `/usr`, `/lib`, etc. as well as `extra_ro_paths`.
+    let mut all_ro_paths: Vec<PathBuf> = extra_ro_paths;
+    for p in &ro_binds_used {
+        let pb = PathBuf::from(p);
+        let canon = std::fs::canonicalize(&pb).unwrap_or(pb);
+        if !all_ro_paths.contains(&canon) {
+            all_ro_paths.push(canon);
+        }
+    }
+
     let mut masked_paths = Vec::new();
 
     // 4. Mask `<workspace>/.receiptgate` safely (handle dir / regular file / symlink without crashing bwrap)
@@ -175,42 +186,61 @@ pub fn wrap_with_bwrap(
         }
     }
 
-    // 5. Protect `<workspace>/.git` (prevents .git/hooks persistence and token theft from config/FETCH_HEAD/logs)
+    // 5. Protect `<workspace>/.git` (never mount onto a symlink; protect canonical target if reachable)
     let git_dir = workspace.join(".git");
-    if !spec.allow_git_write && git_dir.is_dir() {
-        let git_str = git_dir.to_string_lossy().into_owned();
-        cmd.push("--ro-bind".to_string());
-        cmd.push(git_str.clone());
-        cmd.push(git_str);
-        for secret_file in ["config", "FETCH_HEAD"] {
-            let f = git_dir.join(secret_file);
-            if let Ok(m) = std::fs::symlink_metadata(&f)
-                && m.is_file()
-            {
-                let f_str = f.to_string_lossy().into_owned();
-                cmd.push("--ro-bind".to_string());
-                cmd.push("/dev/null".to_string());
-                cmd.push(f_str.clone());
-                masked_paths.push(f_str);
+    if !spec.allow_git_write
+        && let Ok(git_meta) = std::fs::symlink_metadata(&git_dir)
+    {
+        let protect_git_dir = if git_meta.is_dir() {
+            Some(git_dir.clone())
+        } else if git_meta.file_type().is_symlink() {
+            std::fs::canonicalize(&git_dir).ok().filter(|canon| {
+                canon.is_dir()
+                    && (canon.starts_with(workspace)
+                        || all_ro_paths.iter().any(|r| canon.starts_with(r)))
+            })
+        } else {
+            None
+        };
+        if let Some(target_git) = protect_git_dir {
+            let git_str = target_git.to_string_lossy().into_owned();
+            cmd.push("--ro-bind".to_string());
+            cmd.push(git_str.clone());
+            cmd.push(git_str);
+            for secret_file in ["config", "FETCH_HEAD"] {
+                let f = target_git.join(secret_file);
+                if let Ok(m) = std::fs::symlink_metadata(&f)
+                    && m.is_file()
+                {
+                    let f_str = f.to_string_lossy().into_owned();
+                    if !masked_paths.contains(&f_str) {
+                        cmd.push("--ro-bind".to_string());
+                        cmd.push("/dev/null".to_string());
+                        cmd.push(f_str.clone());
+                        masked_paths.push(f_str);
+                    }
+                }
             }
-        }
-        let git_logs = git_dir.join("logs");
-        if let Ok(m) = std::fs::symlink_metadata(&git_logs)
-            && m.is_dir()
-        {
-            let l_str = git_logs.to_string_lossy().into_owned();
-            cmd.push("--tmpfs".to_string());
-            cmd.push(l_str.clone());
-            masked_paths.push(l_str);
+            let git_logs = target_git.join("logs");
+            if let Ok(m) = std::fs::symlink_metadata(&git_logs)
+                && m.is_dir()
+            {
+                let l_str = git_logs.to_string_lossy().into_owned();
+                if !masked_paths.contains(&l_str) {
+                    cmd.push("--tmpfs".to_string());
+                    cmd.push(l_str.clone());
+                    masked_paths.push(l_str);
+                }
+            }
         }
     }
 
-    // 6. Mask explicit `--sign-key` if inside workspace OR any ro_binds path
+    // 6. Mask explicit `--sign-key` if inside workspace OR any mounted RO path (including /etc, /usr, ...)
     if let Some(sk) = sign_key_path
         && let Ok(canon_sk) = std::fs::canonicalize(sk)
     {
         let inside_ws = canon_sk.starts_with(workspace) && !canon_sk.starts_with(&rg_path);
-        let inside_ro = extra_ro_paths.iter().any(|r| canon_sk.starts_with(r));
+        let inside_ro = all_ro_paths.iter().any(|r| canon_sk.starts_with(r));
         if inside_ws || inside_ro {
             let sk_str = canon_sk.to_string_lossy().into_owned();
             if !masked_paths.contains(&sk_str) {
@@ -254,11 +284,11 @@ pub fn wrap_with_bwrap(
                 }
                 MaskKind::Symlink => {
                     // Never pass a symlink as a bwrap mount destination (bwrap aborts!).
-                    // If the symlink target is inside workspace or ro_binds, mask the canonical target instead;
-                    // if outside, it is already unreachable inside the mount namespace.
+                    // If the symlink target is reachable inside workspace OR any mounted RO root
+                    // (including system RO binds like /etc), mask the canonical target instead.
                     if let Ok(canon) = std::fs::canonicalize(&target) {
                         let reachable = canon.starts_with(workspace)
-                            || extra_ro_paths.iter().any(|r| canon.starts_with(r));
+                            || all_ro_paths.iter().any(|r| canon.starts_with(r));
                         if reachable {
                             let c_str = canon.to_string_lossy().into_owned();
                             if !masked_paths.contains(&c_str) {

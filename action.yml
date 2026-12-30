@@ -154,7 +154,12 @@ runs:
         trap 'rm -f "${KEY_DIR}/action.priv"' EXIT
         receiptgate keygen --out-dir "$KEY_DIR" --name action --force
 
-        ARGS=(run --sign-key "${KEY_DIR}/action.priv" --out "$RG_OUT" --pr-comment "$PR_MD" --comment-id "$RG_COMMENT_ID")
+        ARGS=(run --sign-key "${KEY_DIR}/action.priv" --out "$RG_OUT" --pr-comment "$PR_MD")
+        SUPPORTS_COMMENT_ID="false"
+        if receiptgate --help 2>/dev/null | grep -q -- '--comment-id'; then
+          ARGS+=(--comment-id "$RG_COMMENT_ID")
+          SUPPORTS_COMMENT_ID="true"
+        fi
         if [ -n "$RG_CONTRACT" ]; then
           ARGS+=(--contract "$RG_CONTRACT")
         else
@@ -174,6 +179,18 @@ runs:
         RC=$?
         set -e
         rm -f "${KEY_DIR}/action.priv"
+
+        if [ -f "$PR_MD" ] && [ "$SUPPORTS_COMMENT_ID" != "true" ]; then
+          TMP_PR="${STEP_DIR}/pr.scoped.md"
+          while IFS= read -r line || [ -n "$line" ]; do
+            if [ "$line" = "<!-- receiptgate-pr-proof -->" ]; then
+              printf '<!-- receiptgate-pr-proof:%s -->\n' "$RG_COMMENT_ID"
+            else
+              printf '%s\n' "$line"
+            fi
+          done < "$PR_MD" > "$TMP_PR"
+          mv "$TMP_PR" "$PR_MD"
+        fi
 
         EOF_DELIM="RG_EOF_$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')"
         {
@@ -230,13 +247,15 @@ runs:
         fi
         MARKER="<!-- receiptgate-pr-proof:${RG_COMMENT_ID} -->"
         EXISTING_ID=$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
-          | jq -r --arg m "$MARKER" '.[] | select(.body | contains($m)) | .id' \
+          | jq -r --arg m "$MARKER" '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains($m))) | .id' \
           | head -n 1 || true)
+        UPDATED="false"
         if [ -n "$EXISTING_ID" ]; then
-          if ! gh api -X PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" -F "body=@${PR_MD}" >/dev/null 2>&1; then
-            echo "::warning::Could not update PR Proof Block comment (check pull-requests: write permission)."
+          if gh api -X PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" -F "body=@${PR_MD}" >/dev/null 2>&1; then
+            UPDATED="true"
           fi
-        else
+        fi
+        if [ "$UPDATED" != "true" ]; then
           if ! gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" -F "body=@${PR_MD}" >/dev/null 2>&1; then
             echo "::warning::Could not post PR Proof Block comment (check pull-requests: write permission; fork PRs have read-only tokens)."
           fi

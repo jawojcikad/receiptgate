@@ -401,9 +401,15 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
 
     // Exclude receipt/summary output files that reside inside workspace so writing them
     // after post_snapshot never triggers false workspace drift during `verify --check-workspace`.
-    // Escape glob metacharacters so `--out '*.toml'` can never widen ignore_globs!
+    // Escape glob metacharacters so `--out '*.toml'` can never widen ignore_globs,
+    // and refuse outputs that target any path protected by `deny_write_globs`!
     let cwd_now = env::current_dir().unwrap_or_else(|_| workspace.clone());
     let base_ignore_set = snapshot::build_globset(&contract.effective_ignore_globs())?;
+    let deny_write_set = if contract.ensures.deny_write_globs.is_empty() {
+        None
+    } else {
+        Some(snapshot::build_globset(&contract.ensures.deny_write_globs)?)
+    };
     for opt_out in [
         Some(&out_path),
         summary_md_path.as_ref(),
@@ -425,7 +431,18 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
                     opt_out.display()
                 ));
             };
+            #[cfg(windows)]
             let rel_s = rel_raw.replace('\\', "/");
+            #[cfg(not(windows))]
+            let rel_s = rel_raw.to_string();
+            if let Some(ref dw) = deny_write_set
+                && dw.is_match(&rel_s)
+            {
+                return Err(format!(
+                    "refusing output path '{}' because it matches contract deny_write_globs",
+                    rel_s
+                ));
+            }
             if !rel_s.is_empty() && !base_ignore_set.is_match(&rel_s) {
                 let escaped = snapshot::escape_glob_literal(&rel_s);
                 if !contract.ignore_globs.contains(&escaped) {
@@ -591,39 +608,18 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
         signing_key.as_ref(),
     )?;
 
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create directory {}: {}", parent.display(), e))?;
-    }
     let json = serde_json::to_string_pretty(&receipt)
         .map_err(|e| format!("failed to serialize receipt JSON: {}", e))?;
-    fs::write(&out_path, format!("{}\n", json))
-        .map_err(|e| format!("failed to write {}: {}", out_path.display(), e))?;
+    write_output_file_nofollow(&out_path, &workspace, format!("{}\n", json).as_bytes())?;
 
     if let Some(md_path) = summary_md_path {
-        if let Some(parent) = md_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create directory {}: {}", parent.display(), e))?;
-        }
         let md = render_markdown_summary(&receipt);
-        fs::write(&md_path, md)
-            .map_err(|e| format!("failed to write {}: {}", md_path.display(), e))?;
+        write_output_file_nofollow(&md_path, &workspace, md.as_bytes())?;
     }
 
     if let Some(pr_path) = pr_comment_path {
-        if let Some(parent) = pr_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create directory {}: {}", parent.display(), e))?;
-        }
         let pr_md = render_pr_comment(&receipt, comment_id.as_deref());
-        fs::write(&pr_path, pr_md)
-            .map_err(|e| format!("failed to write {}: {}", pr_path.display(), e))?;
+        write_output_file_nofollow(&pr_path, &workspace, pr_md.as_bytes())?;
     }
 
     print_terminal_summary(&receipt, &out_path);
@@ -633,6 +629,70 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
     } else {
         Ok(2)
     }
+}
+
+/// Writes an output file without ever following a symlink at the target path or any parent
+/// component inside the workspace (closes sandboxed-child -> host symlink overwrite attacks!).
+fn write_output_file_nofollow(path: &Path, workspace: &Path, data: &[u8]) -> Result<(), String> {
+    let cwd_now = env::current_dir().unwrap_or_else(|_| workspace.to_path_buf());
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd_now.join(path)
+    };
+    let norm = PathBuf::from(trace::normalize_lexical(&abs));
+
+    // If the output path resides inside workspace, verify NO parent component inside workspace is a symlink
+    if let Ok(rel) = norm.strip_prefix(workspace) {
+        let mut cur = workspace.to_path_buf();
+        if let Some(parent_rel) = rel.parent() {
+            for comp in parent_rel.components() {
+                cur.push(comp.as_os_str());
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "refusing to write output through symlinked directory '{}'",
+                            cur.display()
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        return Err(format!(
+                            "output parent '{}' exists and is not a directory",
+                            cur.display()
+                        ));
+                    }
+                } else {
+                    fs::create_dir(&cur)
+                        .map_err(|e| format!("failed to create directory {}: {}", cur.display(), e))?;
+                }
+            }
+        }
+    } else if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory {}: {}", parent.display(), e))?;
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to overwrite symlink output path '{}'",
+            path.display()
+        ));
+    }
+
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("failed to open output {} with O_NOFOLLOW: {}", path.display(), e))?;
+    f.write_all(data)
+        .map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
+    Ok(())
 }
 
 fn cmd_verify(args: &[String]) -> Result<u8, String> {
@@ -1734,5 +1794,76 @@ match_stdout_of = "ref"
         assert!(!results[1].passed, "cand must FAIL when reference oracle failed!");
         assert!(!checks[1].passed);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_backslash_path_does_not_collide_on_unix() {
+        let base = std::env::temp_dir().join(format!("rg-bs-ut-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(base.join(".github/workflows")).unwrap();
+        fs::write(base.join(".github/workflows/ci.yml"), "clean").unwrap();
+        let before = snapshot_workspace(&base, &[]).unwrap();
+
+        fs::write(base.join(".github\\workflows\\ci.yml"), "clean").unwrap();
+        fs::write(base.join(".github/workflows/ci.yml"), "backdoored").unwrap();
+        let after = snapshot_workspace(&base, &[]).unwrap();
+
+        let diff = diff_snapshots(&before, &after);
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.modified.len(), 1);
+        assert_eq!(diff.modified[0].path, ".github/workflows/ci.yml");
+
+        // Escape & unescape backslash literal globs safely
+        let esc = snapshot::escape_glob_literal(".github\\workflows\\ci.yml");
+        assert!(snapshot::is_escaped_literal_glob(&esc));
+        let gs = snapshot::build_globset(&[esc]).unwrap();
+        assert!(gs.is_match(".github\\workflows\\ci.yml"));
+        assert!(!gs.is_match(".github/workflows/ci.yml"));
+        assert!(!snapshot::is_escaped_literal_glob("bad\\escape"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_empty_dir_file_creation_not_reported_as_deleted() {
+        let base = std::env::temp_dir().join(format!("rg-edir-ut-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(base.join("src")).unwrap();
+        let before = snapshot_workspace(&base, &[]).unwrap();
+        assert!(before.files.contains_key("src"));
+
+        fs::write(base.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let after = snapshot_workspace(&base, &[]).unwrap();
+        let diff = diff_snapshots(&before, &after);
+        assert!(diff.deleted.is_empty(), "src must not appear deleted: {:?}", diff.deleted);
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.added[0].path, "src/main.rs");
+
+        // Removing the file makes src/ empty again — must not report src as added!
+        fs::remove_file(base.join("src/main.rs")).unwrap();
+        let after2 = snapshot_workspace(&base, &[]).unwrap();
+        let diff2 = diff_snapshots(&after, &after2);
+        assert!(diff2.added.is_empty(), "src must not appear added: {:?}", diff2.added);
+        assert_eq!(diff2.deleted.len(), 1);
+        assert_eq!(diff2.deleted[0].path, "src/main.rs");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_strace_enoent_injection_and_ld_linux_bracket_arg() {
+        let sample = r#"
+4001 execve("/usr/bin/python3", ["python3", "-c", "print(1)", ") = -1 ENOENT"], 0x7ff) = 0
+4002 execve("/lib64/ld-linux-x86-64.so.2", ["/lib64/ld-linux-x86-64.so.2", "--argv0", "]", "/usr/bin/curl", "https://example.com"], 0x7ff) = 0
+"#;
+        let audit = trace::parse_strace_text(sample, Path::new("/workspace"));
+        assert!(
+            audit.execs.iter().any(|e| e.ends_with("python3")),
+            "ENOENT substring in argv must not hide python3: {:?}",
+            audit.execs
+        );
+        assert!(
+            audit.execs.iter().any(|e| e.ends_with("curl")),
+            "literal ] in --argv0 must not hide curl: {:?}",
+            audit.execs
+        );
     }
 }

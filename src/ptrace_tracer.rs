@@ -5,15 +5,15 @@ mod linux_x86_64 {
         decode_wait_status, drain_stream_live, timeval_to_ms,
     };
     use crate::trace::{
-        SyscallAudit, canonicalize_best_effort, compute_audit_sha256, extract_loader_target,
-        is_dynamic_loader_name, is_external_unix_socket, is_external_write_path_opts,
-        normalize_lexical, resolve_against_base,
+        SyscallAudit, compute_audit_sha256, extract_loader_target, is_dynamic_loader_name,
+        is_external_unix_socket, is_external_write_path_opts, resolve_left_to_right,
     };
-    use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+    use std::ffi::OsString;
     use std::fs;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::os::unix::process::CommandExt;
-    use std::path::{Path, PathBuf};
+    use std::path::{Component, Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
@@ -48,6 +48,8 @@ mod linux_x86_64 {
     const SYS_LCHOWN: u64 = 94;
     const SYS_UTIME: u64 = 132;
     const SYS_MKNOD: u64 = 133;
+    const SYS_PRCTL: u64 = 157;
+    const PR_SET_DUMPABLE: u64 = 4;
     const SYS_SETXATTR: u64 = 188;
     const SYS_LSETXATTR: u64 = 189;
     const SYS_FSETXATTR: u64 = 190;
@@ -173,10 +175,20 @@ mod linux_x86_64 {
 
         if !skip_bwrap_bootstrap {
             total_events += 1;
-            let root_exe = fs::read_link(format!("/proc/{}/exe", root_pid))
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| argv[0].clone());
-            record_exec_with_loader(&root_exe, argv, &canonical_root, &mut execs);
+            match fs::read_link(format!("/proc/{}/exe", root_pid)) {
+                Ok(p) => {
+                    let root_exe = p.to_string_lossy().into_owned();
+                    record_exec_with_loader(&root_exe, argv, &canonical_root, &mut execs);
+                }
+                Err(_) => {
+                    execs.insert("<unreadable-proc-exe>".to_string());
+                }
+            }
+            // Also record invoked argv[0] so #! scripts (e.g. ./pip3) match deny_exec by basename!
+            if !argv[0].is_empty() {
+                let invoked = resolve_left_to_right(&argv[0], &canonical_root, false);
+                execs.insert(invoked);
+            }
         }
 
         let opts = libc::PTRACE_O_TRACESYSGOOD
@@ -202,6 +214,7 @@ mod linux_x86_64 {
         let mut initial_stop_seen: HashSet<libc::pid_t> = HashSet::new();
         let mut parent_of: HashMap<libc::pid_t, libc::pid_t> = HashMap::new();
         let mut exited_tids: HashSet<libc::pid_t> = HashSet::new();
+        let mut pending_exec: HashMap<libc::pid_t, Vec<String>> = HashMap::new();
         known_tids.insert(root_pid);
         initial_stop_seen.insert(root_pid);
 
@@ -266,6 +279,8 @@ mod linux_x86_64 {
 
             if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
                 known_tids.remove(&tid);
+                initial_stop_seen.remove(&tid);
+                pending_exec.remove(&tid);
                 exited_tids.insert(tid);
                 max_rss_kb = max_rss_kb.max(ru.ru_maxrss.max(0) as u64);
                 if tid == root_pid {
@@ -329,11 +344,15 @@ mod linux_x86_64 {
                             skip_bwrap_bootstrap,
                             &mut active_audit,
                             bwrap_pid,
+                            &mut pending_exec,
                             &mut execs,
                             &mut network_connects,
                             &mut external_writes,
                             &mut total_events,
                         );
+                    } else if r > 0 {
+                        // Syscall exit: if execve/execveat failed (PTRACE_EVENT_EXEC did not fire), clear pending
+                        pending_exec.remove(&tid);
                     }
                     unsafe {
                         libc::ptrace(libc::PTRACE_SYSCALL, tid, 0, 0);
@@ -361,14 +380,33 @@ mod linux_x86_64 {
                         if skip_bwrap_bootstrap && bwrap_pid != Some(tid) {
                             active_audit = true;
                         }
+                        let invoked_list = pending_exec.remove(&tid).unwrap_or_default();
                         if active_audit && bwrap_pid != Some(tid) {
                             total_events += 1;
-                            if let Ok(exe) = fs::read_link(format!("/proc/{}/exe", tid)) {
-                                let exe_s = exe.to_string_lossy().into_owned();
-                                let cmdline = read_proc_cmdline(tid);
-                                let tid_cwd = fs::read_link(format!("/proc/{}/cwd", tid))
-                                    .unwrap_or_else(|_| canonical_root.clone());
-                                record_exec_with_loader(&exe_s, &cmdline, &tid_cwd, &mut execs);
+                            for inv in invoked_list {
+                                execs.insert(inv);
+                            }
+                            match fs::read_link(format!("/proc/{}/exe", tid)) {
+                                Ok(exe) => {
+                                    let exe_s = exe.to_string_lossy().into_owned();
+                                    let cmdline = read_proc_cmdline(tid);
+                                    match fs::read_link(format!("/proc/{}/cwd", tid)) {
+                                        Ok(tid_cwd) => {
+                                            record_exec_with_loader(
+                                                &exe_s, &cmdline, &tid_cwd, &mut execs,
+                                            );
+                                        }
+                                        Err(_) => {
+                                            execs.insert(exe_s.clone());
+                                            if is_dynamic_loader_name(&exe_s) {
+                                                execs.insert("<unreadable-proc-cwd>".to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    execs.insert("<unreadable-proc-exe>".to_string());
+                                }
                             }
                         }
                     }
@@ -461,8 +499,8 @@ mod linux_x86_64 {
         if is_dynamic_loader_name(exe)
             && let Some(target) = extract_loader_target(argv)
         {
-            let resolved = resolve_against_base(&target, cwd);
-            execs.insert(canonicalize_best_effort(&resolved));
+            let resolved = resolve_left_to_right(&target, cwd, false);
+            execs.insert(resolved);
         }
     }
 
@@ -485,6 +523,7 @@ mod linux_x86_64 {
         skip_bwrap_bootstrap: bool,
         active_audit: &mut bool,
         bwrap_pid: Option<libc::pid_t>,
+        pending_exec: &mut HashMap<libc::pid_t, Vec<String>>,
         execs: &mut BTreeSet<String>,
         network_connects: &mut BTreeSet<String>,
         external_writes: &mut BTreeSet<String>,
@@ -516,7 +555,62 @@ mod linux_x86_64 {
         let allow_ephemeral_tmp = skip_bwrap_bootstrap;
 
         match info.nr {
-            SYS_EXECVE | SYS_EXECVEAT => {}
+            SYS_EXECVE => {
+                if let Some(raw) = read_remote_cstr(tid, info.args[0]) {
+                    let mut paths = Vec::new();
+                    match resolve_for_tid(tid, AT_FDCWD_I32, &raw) {
+                        Ok(joined) => {
+                            if let Some(s) = joined.to_str() {
+                                paths.push(s.to_string());
+                            }
+                            if let TraceeResolution::Path(real) =
+                                resolve_tracee_hop_by_hop(tid, &joined)
+                            {
+                                paths.push(real);
+                            }
+                        }
+                        Err(tag) => paths.push(tag),
+                    }
+                    pending_exec.insert(tid, paths);
+                }
+            }
+            SYS_EXECVEAT => {
+                let dirfd = info.args[0] as i32;
+                let flags = info.args[4] as i32;
+                let raw = read_remote_cstr(tid, info.args[1]).unwrap_or_default();
+                let mut paths = Vec::new();
+                if raw.is_empty() && (flags & libc::AT_EMPTY_PATH) != 0 {
+                    match fs::read_link(format!("/proc/{}/fd/{}", tid, dirfd)) {
+                        Ok(t) => paths.push(t.to_string_lossy().into_owned()),
+                        Err(_) => {
+                            paths.push(format!("<unreadable-proc-fd:tid={},fd={}>", tid, dirfd))
+                        }
+                    }
+                } else if !raw.is_empty() {
+                    match resolve_for_tid(tid, dirfd, &raw) {
+                        Ok(joined) => {
+                            if let Some(s) = joined.to_str() {
+                                paths.push(s.to_string());
+                            }
+                            if let TraceeResolution::Path(real) =
+                                resolve_tracee_hop_by_hop(tid, &joined)
+                            {
+                                paths.push(real);
+                            }
+                        }
+                        Err(tag) => paths.push(tag),
+                    }
+                }
+                pending_exec.insert(tid, paths);
+            }
+            SYS_PRCTL if info.args[0] == PR_SET_DUMPABLE && info.args[1] == 0 => {
+                // Fail closed: dropping dumpable hides /proc/<tid>/{exe,cwd,fd} from the tracer!
+                *total_events += 1;
+                let tag = "<prctl-non-dumpable>".to_string();
+                execs.insert(tag.clone());
+                network_connects.insert(tag.clone());
+                external_writes.insert(tag);
+            }
             SYS_IO_URING_SETUP | SYS_IO_URING_ENTER => {
                 *total_events += 1;
                 network_connects.insert("<io_uring-untraceable-bypass>".to_string());
@@ -552,7 +646,13 @@ mod linux_x86_64 {
                 );
             }
             SYS_SENDMMSG if info.args[1] != 0 && info.args[2] > 0 => {
-                let count = info.args[2].min(64);
+                const MAX_SENDMMSG: u64 = 1024; // Linux UIO_MAXIOV
+                if info.args[2] > MAX_SENDMMSG {
+                    *total_events += 1;
+                    network_connects
+                        .insert(format!("<sendmmsg-vlen-truncated:{}>", info.args[2]));
+                }
+                let count = info.args[2].min(MAX_SENDMMSG);
                 for idx in 0..count {
                     let elem_ptr = info.args[1].wrapping_add(idx * 64);
                     inspect_msghdr(tid, elem_ptr, canonical_root, network_connects, total_events);
@@ -776,13 +876,19 @@ mod linux_x86_64 {
         allow_ephemeral_tmp: bool,
         external_writes: &mut BTreeSet<String>,
     ) {
-        if let Ok(target) = fs::read_link(format!("/proc/{}/fd/{}", tid, fd)) {
-            let t_str = target.to_string_lossy();
-            if t_str.starts_with("pipe:[") || t_str.starts_with("socket:[") {
-                return;
+        match fs::read_link(format!("/proc/{}/fd/{}", tid, fd)) {
+            Ok(target) => {
+                let t_str = target.to_string_lossy();
+                if t_str.starts_with("pipe:[") || t_str.starts_with("socket:[") {
+                    return;
+                }
+                if is_external_write_path_opts(&t_str, canonical_root, allow_ephemeral_tmp) {
+                    external_writes.insert(t_str.into_owned());
+                }
             }
-            if is_external_write_path_opts(&t_str, canonical_root, allow_ephemeral_tmp) {
-                external_writes.insert(t_str.into_owned());
+            Err(_) => {
+                // Fail closed if tracee made /proc/<tid>/fd unreadable (e.g. non-dumpable)
+                external_writes.insert(format!("<unreadable-proc-fd:tid={},fd={}>", tid, fd));
             }
         }
     }
@@ -800,8 +906,14 @@ mod linux_x86_64 {
         allow_ephemeral_tmp: bool,
         external_writes: &mut BTreeSet<String>,
     ) {
-        let initial = resolve_for_tid(tid, dirfd, raw_path, canonical_root);
-        match resolve_tracee_hop_by_hop(tid, &initial) {
+        let joined = match resolve_for_tid(tid, dirfd, raw_path) {
+            Ok(p) => p,
+            Err(tag) => {
+                external_writes.insert(tag);
+                return;
+            }
+        };
+        match resolve_tracee_hop_by_hop(tid, &joined) {
             TraceeResolution::SafeStdioPipe => {}
             TraceeResolution::Path(real_path) => {
                 if is_external_write_path_opts(&real_path, canonical_root, allow_ephemeral_tmp) {
@@ -811,152 +923,189 @@ mod linux_x86_64 {
         }
     }
 
-    /// Walks symlinks hop-by-hop strictly in the TRACEE's `/proc/<tid>` context so workspace symlinks
-    /// pointing to `/proc/self/fd/0` or `/dev/stdout` NEVER resolve against receiptgate's own fds!
-    fn resolve_tracee_hop_by_hop(tid: libc::pid_t, start_path: &str) -> TraceeResolution {
-        let mut current = normalize_lexical(Path::new(start_path));
+    /// Strict left-to-right `path_resolution(7)` walker in the TRACEE's `/proc/<tid>` context.
+    /// Never collapses `..` lexically before expanding preceding symlinks, and fails closed
+    /// on unreadable `/proc/<tid>/fd/*` entries.
+    fn resolve_tracee_hop_by_hop(tid: libc::pid_t, start_path: &Path) -> TraceeResolution {
+        let mut pending: VecDeque<OsString> = VecDeque::new();
+        for comp in start_path.components() {
+            match comp {
+                Component::Normal(seg) => pending.push_back(seg.to_os_string()),
+                Component::ParentDir => pending.push_back(OsString::from("..")),
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
 
-        for _ in 0..40 {
-            // 1. Rewrite /dev/std*, /dev/fd/*, /proc/self/*, /proc/thread-self/* into /proc/<tid>/*
-            current = rewrite_magic_proc_dev(tid, &current);
+        let mut resolved: Vec<OsString> = Vec::new();
+        let mut hops: usize = 0;
 
-            // 2. Strip /proc/<pid>/root prefix
-            if let Some(stripped) = strip_proc_pid_root(&current) {
-                current = normalize_lexical(Path::new(&stripped));
+        let build_path = |parts: &[OsString]| -> PathBuf {
+            let mut pb = PathBuf::from("/");
+            for p in parts {
+                pb.push(p);
+            }
+            pb
+        };
+
+        while let Some(comp) = pending.pop_front() {
+            if comp.is_empty() || comp == "." {
+                continue;
+            }
+            if comp == ".." {
+                resolved.pop();
                 continue;
             }
 
-            // 3. Resolve /proc/<target_tid>/fd/<n>[/suffix] directly via kernel read_link
-            if let Some((target_tid, fd_str, suffix)) = parse_proc_pid_fd(&current) {
-                if let Ok(link_target) = fs::read_link(format!("/proc/{}/fd/{}", target_tid, fd_str))
-                {
-                    let lt = link_target.to_string_lossy();
-                    if suffix.is_none()
-                        && matches!(fd_str.as_str(), "0" | "1" | "2")
-                        && (lt.starts_with("pipe:[") || lt.starts_with("socket:["))
-                    {
-                        return TraceeResolution::SafeStdioPipe;
-                    }
-                    current = match suffix {
-                        Some(s) => resolve_against_base(&s, Path::new(lt.as_ref())),
-                        None => normalize_lexical(Path::new(lt.as_ref())),
-                    };
+            resolved.push(comp);
+
+            // Rewrite magic /dev/std*, /dev/fd, /proc/self, /proc/thread-self into /proc/<tid>/*
+            if resolved.len() == 2 && resolved[0] == "dev" {
+                let fd_opt = match resolved[1].to_str() {
+                    Some("stdin") => Some("0"),
+                    Some("stdout") => Some("1"),
+                    Some("stderr") => Some("2"),
+                    _ => None,
+                };
+                if let Some(fd_num) = fd_opt {
+                    resolved.clear();
+                    resolved.push(OsString::from("proc"));
+                    resolved.push(OsString::from(tid.to_string()));
+                    resolved.push(OsString::from("fd"));
+                    resolved.push(OsString::from(fd_num));
+                } else if resolved[1] == "fd" {
+                    resolved.clear();
+                    resolved.push(OsString::from("proc"));
+                    resolved.push(OsString::from(tid.to_string()));
+                    resolved.push(OsString::from("fd"));
                     continue;
                 }
-                return TraceeResolution::Path(current);
+            } else if resolved.len() == 2
+                && resolved[0] == "proc"
+                && (resolved[1] == "self" || resolved[1] == "thread-self")
+            {
+                resolved[1] = OsString::from(tid.to_string());
+                continue;
             }
 
-            // 4. Walk path prefixes from root to catch any intermediate or leaf symlink
-            let p = Path::new(&current);
-            let mut prefix = PathBuf::new();
-            let mut followed_symlink = false;
-            let comps: Vec<_> = p.components().collect();
-            for (idx, comp) in comps.iter().enumerate() {
-                prefix.push(comp.as_os_str());
-                if idx == 0 {
-                    continue; // "/"
-                }
-                if let Ok(meta) = fs::symlink_metadata(&prefix)
-                    && meta.file_type().is_symlink()
-                    && let Ok(target) = fs::read_link(&prefix)
-                {
-                    let mut next = if target.is_absolute() {
-                        target
-                    } else {
-                        prefix
-                            .parent()
-                            .unwrap_or_else(|| Path::new("/"))
-                            .join(target)
-                    };
-                    for rem in &comps[idx + 1..] {
-                        next.push(rem.as_os_str());
+            // Strip /proc/<pid>/root
+            if resolved.len() == 3
+                && resolved[0] == "proc"
+                && resolved[2] == "root"
+                && resolved[1]
+                    .to_str()
+                    .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+            {
+                resolved.clear();
+                continue;
+            }
+
+            // Resolve /proc/<pid>/fd/<n> directly in kernel context
+            if resolved.len() == 4
+                && resolved[0] == "proc"
+                && resolved[2] == "fd"
+                && resolved[1]
+                    .to_str()
+                    .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+            {
+                let target_pid = resolved[1].to_string_lossy().into_owned();
+                let fd_str = resolved[3].to_string_lossy().into_owned();
+                match fs::read_link(format!("/proc/{}/fd/{}", target_pid, fd_str)) {
+                    Ok(link_target) => {
+                        let lt = link_target.to_string_lossy();
+                        if pending.is_empty()
+                            && matches!(fd_str.as_str(), "0" | "1" | "2")
+                            && (lt.starts_with("pipe:[") || lt.starts_with("socket:["))
+                        {
+                            return TraceeResolution::SafeStdioPipe;
+                        }
+                        if !link_target.is_absolute() {
+                            return TraceeResolution::Path(lt.into_owned());
+                        }
+                        hops += 1;
+                        if hops > 40 {
+                            return TraceeResolution::Path("<symlink-loop>".to_string());
+                        }
+                        resolved.clear();
+                        let mut target_comps: Vec<OsString> = Vec::new();
+                        for tc in link_target.components() {
+                            match tc {
+                                Component::Normal(s) => target_comps.push(s.to_os_string()),
+                                Component::ParentDir => target_comps.push(OsString::from("..")),
+                                _ => {}
+                            }
+                        }
+                        for tc in target_comps.into_iter().rev() {
+                            pending.push_front(tc);
+                        }
+                        continue;
                     }
-                    current = normalize_lexical(&next);
-                    followed_symlink = true;
-                    break;
+                    Err(_) => {
+                        return TraceeResolution::Path(format!(
+                            "<unreadable-proc-fd:/proc/{}/fd/{}>",
+                            target_pid, fd_str
+                        ));
+                    }
                 }
             }
-            if !followed_symlink {
-                return TraceeResolution::Path(current);
+
+            // Skip symlink checks on /proc itself or /proc/<pid> pseudo-dirs
+            if resolved[0] == "proc" && resolved.len() <= 3 {
+                continue;
+            }
+
+            let cur_path = build_path(&resolved);
+            if let Ok(meta) = fs::symlink_metadata(&cur_path)
+                && meta.file_type().is_symlink()
+            {
+                hops += 1;
+                if hops > 40 {
+                    return TraceeResolution::Path("<symlink-loop>".to_string());
+                }
+                match fs::read_link(&cur_path) {
+                    Ok(target) => {
+                        resolved.pop();
+                        if target.is_absolute() {
+                            resolved.clear();
+                        }
+                        let mut target_comps: Vec<OsString> = Vec::new();
+                        for tc in target.components() {
+                            match tc {
+                                Component::Normal(s) => target_comps.push(s.to_os_string()),
+                                Component::ParentDir => target_comps.push(OsString::from("..")),
+                                _ => {}
+                            }
+                        }
+                        for tc in target_comps.into_iter().rev() {
+                            pending.push_front(tc);
+                        }
+                    }
+                    Err(_) => {
+                        return TraceeResolution::Path(format!(
+                            "<unreadable-symlink:{}>",
+                            cur_path.display()
+                        ));
+                    }
+                }
             }
         }
-        TraceeResolution::Path(current)
+
+        TraceeResolution::Path(build_path(&resolved).to_string_lossy().into_owned())
     }
 
-    fn rewrite_magic_proc_dev(tid: libc::pid_t, path: &str) -> String {
-        if path == "/dev/stdin" {
-            return format!("/proc/{}/fd/0", tid);
-        }
-        if path == "/dev/stdout" {
-            return format!("/proc/{}/fd/1", tid);
-        }
-        if path == "/dev/stderr" {
-            return format!("/proc/{}/fd/2", tid);
-        }
-        if let Some(rest) = path.strip_prefix("/dev/fd/") {
-            return format!("/proc/{}/fd/{}", tid, rest);
-        }
-        if let Some(rest) = path.strip_prefix("/proc/self/") {
-            return format!("/proc/{}/{}", tid, rest);
-        }
-        if let Some(rest) = path.strip_prefix("/proc/thread-self/") {
-            return format!("/proc/{}/{}", tid, rest);
-        }
-        path.to_string()
-    }
-
-    fn strip_proc_pid_root(path: &str) -> Option<String> {
-        let rest = path.strip_prefix("/proc/")?;
-        let slash = rest.find('/')?;
-        let pid_part = &rest[..slash];
-        if pid_part.is_empty() || !pid_part.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        let after_pid = &rest[slash + 1..];
-        if after_pid == "root" {
-            return Some("/".to_string());
-        }
-        after_pid.strip_prefix("root/").map(|s| format!("/{}", s))
-    }
-
-    fn parse_proc_pid_fd(path: &str) -> Option<(String, String, Option<String>)> {
-        let rest = path.strip_prefix("/proc/")?;
-        let slash = rest.find('/')?;
-        let pid_part = &rest[..slash];
-        if pid_part.is_empty() || !pid_part.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        let fd_rest = rest[slash + 1..].strip_prefix("fd/")?;
-        if fd_rest.is_empty() {
-            return None;
-        }
-        match fd_rest.find('/') {
-            Some(idx) => Some((
-                pid_part.to_string(),
-                fd_rest[..idx].to_string(),
-                Some(fd_rest[idx + 1..].to_string()),
-            )),
-            None => Some((pid_part.to_string(), fd_rest.to_string(), None)),
-        }
-    }
-
-    fn resolve_for_tid(
-        tid: libc::pid_t,
-        dirfd: i32,
-        raw_path: &str,
-        canonical_root: &Path,
-    ) -> String {
+    /// Joins `raw_path` with tracee's cwd or dirfd WITHOUT premature `normalize_lexical`,
+    /// failing closed if `/proc/<tid>/{cwd,fd}` is unreadable (e.g. non-dumpable tracee).
+    fn resolve_for_tid(tid: libc::pid_t, dirfd: i32, raw_path: &str) -> Result<PathBuf, String> {
         if raw_path.starts_with('/') {
-            return normalize_lexical(Path::new(raw_path));
+            return Ok(PathBuf::from(raw_path));
         }
         let base: PathBuf = if dirfd == AT_FDCWD_I32 {
             fs::read_link(format!("/proc/{}/cwd", tid))
-                .unwrap_or_else(|_| canonical_root.to_path_buf())
+                .map_err(|_| format!("<unreadable-proc-cwd:tid={}>", tid))?
         } else {
             fs::read_link(format!("/proc/{}/fd/{}", tid, dirfd))
-                .unwrap_or_else(|_| canonical_root.to_path_buf())
+                .map_err(|_| format!("<unreadable-proc-fd:tid={},fd={}>", tid, dirfd))?
         };
-        resolve_against_base(raw_path, &base)
+        Ok(base.join(raw_path))
     }
 
     fn read_remote_bytes(tid: libc::pid_t, addr: u64, out: &mut [u8]) -> bool {
@@ -1082,10 +1231,24 @@ mod linux_x86_64 {
                     .unwrap_or(path_bytes.len());
                 String::from_utf8_lossy(&path_bytes[..end]).into_owned()
             };
-            if is_external_unix_socket(&sun, canonical_root) {
+            if sun.is_empty() || sun == "/var/run/nscd/socket" {
+                None
+            } else if sun.starts_with('@') || sun.starts_with('\0') {
                 Some(format!("AF_UNIX:{}", sun))
             } else {
-                None
+                match resolve_for_tid(tid, AT_FDCWD_I32, &sun) {
+                    Ok(joined) => match resolve_tracee_hop_by_hop(tid, &joined) {
+                        TraceeResolution::SafeStdioPipe => None,
+                        TraceeResolution::Path(real) => {
+                            if is_external_unix_socket(&real, canonical_root) {
+                                Some(format!("AF_UNIX:{}", real))
+                            } else {
+                                None
+                            }
+                        }
+                    },
+                    Err(tag) => Some(format!("AF_UNIX:{}", tag)),
+                }
             }
         } else if family == libc::AF_PACKET {
             Some("AF_PACKET".to_string())

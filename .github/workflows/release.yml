@@ -89,9 +89,11 @@ jobs:
             gh release create "$TAG" "${DIST}"/* --title "ReceiptGate ${TAG}" --notes-file "$NOTES"
           fi
 
-          # Keep major floating tag (e.g. v0 or v1) pointing at the latest stable semver release
-          MAJOR_TAG="$(echo "$TAG" | sed -E 's/^(v[0-9]+)\..*/\1/')"
-          if [ "$MAJOR_TAG" != "$TAG" ] && echo "$MAJOR_TAG" | grep -qE '^v[0-9]+$'; then
-            git tag -f "$MAJOR_TAG" "$TAG"
-            git push -f origin "$MAJOR_TAG"
+          # Keep major floating tag (e.g. v0 or v1) pointing ONLY at stable semver releases (never prereleases)
+          if echo "$TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            MAJOR_TAG="$(echo "$TAG" | sed -E 's/^(v[0-9]+)\..*/\1/')"
+            if [ "$MAJOR_TAG" != "$TAG" ] && echo "$MAJOR_TAG" | grep -qE '^v[0-9]+$'; then
+              git tag -f "$MAJOR_TAG" "$TAG"
+              git push -f origin "$MAJOR_TAG"
+            fi
           fi

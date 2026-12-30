@@ -698,7 +698,17 @@ pub fn evaluate_ensures(
             let bad: Vec<&String> = report
                 .needed_libs
                 .iter()
-                .filter(|lib| deny.is_match(lib.as_str()))
+                .filter(|lib| {
+                    // Fail closed on unresolvable/empty sentinels AND match path-qualified basenames
+                    if lib.starts_with('<') {
+                        return true;
+                    }
+                    let base_match = Path::new(lib.as_str())
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|b| deny.is_match(b));
+                    deny.is_match(lib.as_str()) || base_match
+                })
                 .collect();
             if !bad.is_empty() {
                 failures.push(format!("forbidden DT_NEEDED libs: {:?}", bad));
@@ -783,11 +793,10 @@ pub fn evaluate_ensures(
             Some(t) => {
                 let mut forbidden = Vec::new();
                 for bin in &t.execs {
-                    // Fail closed on fileless memfd / deleted binaries or non-x86_64 compat ABI syscalls
+                    // Fail closed on fileless memfd, deleted binaries, or any tracer sentinel `<...>`
                     if bin.starts_with("/memfd:")
                         || bin.ends_with(" (deleted)")
-                        || bin.starts_with("<non-x86_64-syscall-arch:")
-                        || bin.starts_with("<unresolvable-fd-exec:")
+                        || bin.starts_with('<')
                     {
                         forbidden.push(bin.clone());
                         continue;

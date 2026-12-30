@@ -7,8 +7,8 @@ use crate::elf::ElfReport;
 use crate::isolate::SandboxInfo;
 use crate::runner::ExecOutcome;
 use crate::snapshot::{
-    TreeDiff, TreeSnapshot, build_globset, compute_diff_sha256, is_escaped_literal_glob,
-    safe_workspace_existing_file, snapshot_workspace,
+    TreeDiff, TreeSnapshot, build_globset, compute_diff_sha256, safe_workspace_existing_file,
+    snapshot_workspace, unescape_literal_glob,
 };
 use crate::trace::{SyscallAudit, compute_audit_sha256};
 use ed25519_dalek::SigningKey;
@@ -401,31 +401,20 @@ pub fn verify_receipt(
         } else {
             let deny_set = build_globset(&exp_contract.ensures.deny_write_globs).ok();
             for g in &extra {
-                if !is_escaped_literal_glob(g) {
+                let Some(unesc) = unescape_literal_glob(g) else {
                     errors.push(format!(
                         "receipt ignore_globs contains non-literal/wildcard entry '{}' not in pinned contract",
                         g
                     ));
-                } else if let Some(ref ds) = deny_set {
-                    // Unescape to check whether it tries to hide a deny_write_globs target
-                    let mut unesc = String::new();
-                    let mut it = g.chars();
-                    while let Some(c) = it.next() {
-                        if c == '[' {
-                            if let Some(inner) = it.next() {
-                                unesc.push(inner);
-                                let _ = it.next();
-                            }
-                        } else {
-                            unesc.push(c);
-                        }
-                    }
-                    if ds.is_match(&unesc) {
-                        errors.push(format!(
-                            "receipt ignore_globs entry '{}' attempts to hide a deny_write_globs path",
-                            unesc
-                        ));
-                    }
+                    continue;
+                };
+                if let Some(ref ds) = deny_set
+                    && ds.is_match(&unesc)
+                {
+                    errors.push(format!(
+                        "receipt ignore_globs entry '{}' attempts to hide a deny_write_globs path",
+                        unesc
+                    ));
                 }
             }
         }

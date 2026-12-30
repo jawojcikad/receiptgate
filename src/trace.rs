@@ -1,6 +1,7 @@
 use crate::crypto::sha256_bytes;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -216,25 +217,25 @@ pub fn parse_strace_text_opts(
             continue;
         }
 
-        let mut record_write = |raw_resolved: String, return_fd_path: Option<String>| {
+        let mut record_write = |raw_joined: PathBuf, return_fd_path: Option<String>| {
             // If strace -y told us the exact kernel-opened fd target (`= 4</real/path>`), trust it first!
             if let Some(ref rf) = return_fd_path {
                 if rf.starts_with("pipe:[") || rf.starts_with("socket:[") {
                     return;
                 }
-                let real = canonicalize_best_effort(&expand_proc_root(rf));
+                let real = resolve_left_to_right(&expand_proc_root(rf), Path::new("/"), true);
                 if is_external_write_path_opts(&real, canonical_root, allow_ephemeral_tmp) {
                     external_writes.insert(real);
                 }
                 return;
             }
+            let raw_s = raw_joined.to_string_lossy();
             // Fail closed on unresolvable /proc/*/fd/* or /dev/fd/* or /dev/std* (never resolve in host context!)
-            if is_proc_or_dev_fd_path(&raw_resolved) {
-                external_writes.insert(format!("<unresolvable-fd-write:{}>", raw_resolved));
+            if is_proc_or_dev_fd_path(&raw_s) {
+                external_writes.insert(format!("<unresolvable-fd-write:{}>", raw_s));
                 return;
             }
-            let expanded = expand_proc_root(&raw_resolved);
-            let real = canonicalize_best_effort_no_proc_self(&expanded);
+            let real = resolve_left_to_right(&raw_s, Path::new("/"), false);
             if is_proc_or_dev_fd_path(&real) {
                 external_writes.insert(format!("<unresolvable-fd-write:{}>", real));
                 return;
@@ -249,7 +250,7 @@ pub fn parse_strace_text_opts(
             if !call_failed(rest)
                 && let Some(dir) = extract_first_quoted(rest)
             {
-                let next = PathBuf::from(resolve_against_base(&dir, cwd));
+                let next = PathBuf::from(resolve_left_to_right(&dir, cwd, false));
                 pid_cwds.insert(pid.clone(), next);
             }
         } else if let Some(rest) = call.strip_prefix("fchdir(") {
@@ -267,14 +268,15 @@ pub fn parse_strace_text_opts(
             if !call_enoent(rest)
                 && let Some(path) = extract_first_quoted(rest)
             {
-                record_strace_exec(&path, rest, cwd, &mut execs);
+                record_strace_exec(&path, rest, 1, cwd, &mut execs);
             }
         } else if let Some(rest) = call.strip_prefix("execveat(") {
             total_events += 1;
             if !call_enoent(rest)
-                && let Some(resolved) = resolve_at_path(rest, cwd)
+                && let Some(joined) = join_at_path(rest, cwd)
             {
-                record_strace_exec(&resolved, rest, cwd, &mut execs);
+                let p_s = joined.to_string_lossy().into_owned();
+                record_strace_exec(&p_s, rest, 2, cwd, &mut execs);
             }
         } else if call.starts_with("io_uring_setup(") || call.starts_with("io_uring_enter(") {
             total_events += 1;
@@ -288,7 +290,7 @@ pub fn parse_strace_text_opts(
             .or_else(|| call.strip_prefix("bind("))
         {
             total_events += 1;
-            for ep in extract_sockaddr_endpoints(rest, canonical_root) {
+            for ep in extract_sockaddr_endpoints(rest, cwd, canonical_root) {
                 network_connects.insert(ep);
             }
         } else if call.starts_with("listen(") {
@@ -300,9 +302,9 @@ pub fn parse_strace_text_opts(
         {
             total_events += 1;
             if is_write_flags(rest)
-                && let Some(resolved) = resolve_at_path(rest, cwd)
+                && let Some(joined) = join_at_path(rest, cwd)
             {
-                record_write(resolved, extract_return_fd_annotation(rest));
+                record_write(joined, extract_return_fd_annotation(rest));
             }
         } else if let Some(rest) = call.strip_prefix("open(") {
             total_events += 1;
@@ -310,7 +312,7 @@ pub fn parse_strace_text_opts(
                 && let Some(path) = extract_first_quoted(rest)
             {
                 record_write(
-                    resolve_against_base(&path, cwd),
+                    join_against_base(&path, cwd),
                     extract_return_fd_annotation(rest),
                 );
             }
@@ -334,7 +336,7 @@ pub fn parse_strace_text_opts(
             total_events += 1;
             if let Some(path) = extract_first_quoted(rest) {
                 record_write(
-                    resolve_against_base(&path, cwd),
+                    join_against_base(&path, cwd),
                     extract_return_fd_annotation(rest),
                 );
             }
@@ -346,7 +348,7 @@ pub fn parse_strace_text_opts(
         {
             total_events += 1;
             if let Some(fd_path) = extract_fd_annotation(rest) {
-                record_write(normalize_lexical(Path::new(&fd_path)), None);
+                record_write(PathBuf::from(fd_path), None);
             }
         } else if let Some(rest) = call
             .strip_prefix("unlinkat(")
@@ -359,11 +361,11 @@ pub fn parse_strace_text_opts(
             .or_else(|| call.strip_prefix("utimensat("))
         {
             total_events += 1;
-            if let Some(resolved) = resolve_at_path(rest, cwd) {
-                record_write(resolved, None);
+            if let Some(joined) = join_at_path(rest, cwd) {
+                record_write(joined, None);
             } else if let Some(fd_path) = extract_fd_annotation(rest) {
                 // utimensat(fd<path>, NULL, ...) (futimens!)
-                record_write(normalize_lexical(Path::new(&fd_path)), None);
+                record_write(PathBuf::from(fd_path), None);
             }
         } else if let Some(rest) = call
             .strip_prefix("rename(")
@@ -371,18 +373,18 @@ pub fn parse_strace_text_opts(
         {
             total_events += 1;
             for path in extract_all_quoted(rest) {
-                record_write(resolve_against_base(&path, cwd), None);
+                record_write(join_against_base(&path, cwd), None);
             }
         } else if let Some(rest) = call.strip_prefix("symlink(") {
             total_events += 1;
             let q = extract_all_quoted(rest);
             if let Some(linkpath) = q.get(1) {
-                record_write(resolve_against_base(linkpath, cwd), None);
+                record_write(join_against_base(linkpath, cwd), None);
             }
         } else if let Some(rest) = call.strip_prefix("symlinkat(") {
             total_events += 1;
-            if let Some(resolved) = resolve_nth_at_pair(rest, 1, cwd) {
-                record_write(resolved, None);
+            if let Some(joined) = join_nth_at_pair(rest, 1, cwd) {
+                record_write(joined, None);
             }
         } else if let Some(rest) = call
             .strip_prefix("renameat(")
@@ -390,10 +392,10 @@ pub fn parse_strace_text_opts(
             .or_else(|| call.strip_prefix("linkat("))
         {
             total_events += 1;
-            if let Some(r1) = resolve_nth_at_pair(rest, 0, cwd) {
+            if let Some(r1) = join_nth_at_pair(rest, 0, cwd) {
                 record_write(r1, None);
             }
-            if let Some(r2) = resolve_nth_at_pair(rest, 2, cwd) {
+            if let Some(r2) = join_nth_at_pair(rest, 2, cwd) {
                 record_write(r2, None);
             }
         }
@@ -415,28 +417,51 @@ pub fn parse_strace_text_opts(
     }
 }
 
-fn record_strace_exec(raw_path: &str, rest: &str, cwd: &Path, execs: &mut BTreeSet<String>) {
+fn record_strace_exec(
+    raw_path: &str,
+    rest: &str,
+    argv_arg_idx: usize,
+    cwd: &Path,
+    execs: &mut BTreeSet<String>,
+) {
     if is_proc_or_dev_fd_path(raw_path) {
         execs.insert(format!("<unresolvable-fd-exec:{}>", raw_path));
         return;
     }
-    let resolved = resolve_against_base(raw_path, cwd);
-    let canon = canonicalize_best_effort(&resolved);
+    let raw_norm = normalize_lexical(&join_against_base(raw_path, cwd));
+    if !raw_norm.is_empty() && !is_proc_or_dev_fd_path(&raw_norm) {
+        execs.insert(raw_norm);
+    }
+    let canon = resolve_left_to_right(raw_path, cwd, false);
+    if is_proc_or_dev_fd_path(&canon) {
+        execs.insert(format!("<unresolvable-fd-exec:{}>", canon));
+        return;
+    }
     execs.insert(canon.clone());
     // Inspect #! shebang interpreter if script exists on disk
     if let Some(interp) = read_shebang_interpreter(Path::new(&canon)) {
-        execs.insert(canonicalize_best_effort(&interp));
+        execs.insert(resolve_left_to_right(&interp, Path::new("/"), false));
     }
-    // Inspect dynamic-loader argv (`ld-linux --library-path /lib /usr/bin/curl`)
-    if is_dynamic_loader_name(&canon)
-        && let Some(bracket_start) = rest.find('[')
-        && let Some(bracket_end) = rest[bracket_start..].find(']')
-    {
-        let argv_slice = &rest[bracket_start + 1..bracket_start + bracket_end];
-        let argv = extract_all_quoted(argv_slice);
-        if let Some(target) = extract_loader_target(&argv) {
-            let t_res = resolve_against_base(&target, cwd);
-            execs.insert(canonicalize_best_effort(&t_res));
+    // Inspect dynamic-loader argv using quote/bracket-aware top-level arg splitting
+    // (immune to literal `]` inside `--argv0 "]"`!).
+    if is_dynamic_loader_name(&canon) {
+        let args = split_args_top_level(rest);
+        if let Some(argv_arg) = args.get(argv_arg_idx) {
+            let trimmed = argv_arg
+                .trim()
+                .strip_prefix('[')
+                .unwrap_or(argv_arg)
+                .strip_suffix(']')
+                .unwrap_or(argv_arg);
+            let argv = extract_all_quoted(trimmed);
+            if let Some(target) = extract_loader_target(&argv) {
+                let t_norm = normalize_lexical(&join_against_base(&target, cwd));
+                if !t_norm.is_empty() && !is_proc_or_dev_fd_path(&t_norm) {
+                    execs.insert(t_norm);
+                }
+                let t_res = resolve_left_to_right(&target, cwd, false);
+                execs.insert(t_res);
+            }
         }
     }
 }
@@ -493,80 +518,100 @@ fn expand_proc_root(path: &str) -> String {
     path.to_string()
 }
 
-/// Hop-by-hop symlink resolver that NEVER follows into `/proc/self/*`, `/dev/fd/*`, or `/dev/std*`
-/// in the host tracer's context (prevents symlink -> /proc/self/fd/0 bypass in strace!).
-fn canonicalize_best_effort_no_proc_self(path: &str) -> String {
-    let mut current = PathBuf::from(path);
-    for _ in 0..40 {
-        let cur_str = current.to_string_lossy();
-        if is_proc_or_dev_fd_path(&cur_str) {
+/// Strict left-to-right `path_resolution(7)` symlink expander matching Linux kernel semantics
+/// (never collapses `..` before expanding preceding symlinks). When `follow_proc_self` is false,
+/// halts immediately on `/proc/*/fd/*`, `/dev/fd/*`, or `/dev/std*` so host fds are never read.
+pub fn resolve_left_to_right(raw_path: &str, base: &Path, follow_proc_self: bool) -> String {
+    let joined = join_against_base(raw_path, base);
+    let mut pending: VecDeque<OsString> = VecDeque::new();
+    for comp in joined.components() {
+        match comp {
+            Component::Normal(seg) => pending.push_back(seg.to_os_string()),
+            Component::ParentDir => pending.push_back(OsString::from("..")),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+
+    let mut resolved: Vec<OsString> = Vec::new();
+    let mut hops: usize = 0;
+
+    let build_path = |parts: &[OsString]| -> PathBuf {
+        let mut pb = PathBuf::from("/");
+        for p in parts {
+            pb.push(p);
+        }
+        pb
+    };
+
+    while let Some(comp) = pending.pop_front() {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            resolved.pop();
+            continue;
+        }
+        resolved.push(comp);
+
+        let cur_path = build_path(&resolved);
+        let cur_str = cur_path.to_string_lossy();
+        if !follow_proc_self && is_proc_or_dev_fd_path(&cur_str) {
             return cur_str.into_owned();
         }
-        if let Ok(meta) = fs::symlink_metadata(&current)
-            && meta.file_type().is_symlink()
-            && let Ok(target) = fs::read_link(&current)
+        if resolved.len() == 3
+            && resolved[0] == "proc"
+            && resolved[2] == "root"
+            && (resolved[1] == "self"
+                || resolved[1] == "thread-self"
+                || resolved[1]
+                    .to_str()
+                    .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())))
         {
-            let next = if target.is_absolute() {
-                target
-            } else {
-                current
-                    .parent()
-                    .unwrap_or_else(|| Path::new("/"))
-                    .join(target)
-            };
-            current = PathBuf::from(normalize_lexical(&next));
+            resolved.clear();
             continue;
         }
-        if let Ok(canon) = fs::canonicalize(&current) {
-            return canon.to_string_lossy().into_owned();
+        if resolved[0] == "proc" && resolved.len() <= 3 {
+            continue;
         }
-        if let (Some(parent), Some(name)) = (current.parent(), current.file_name())
-            && let Ok(canon_parent) = fs::canonicalize(parent)
-        {
-            return canon_parent.join(name).to_string_lossy().into_owned();
-        }
-        break;
-    }
-    current.to_string_lossy().into_owned()
-}
 
-pub fn canonicalize_best_effort(path: &str) -> String {
-    let mut current = PathBuf::from(path);
-    for _ in 0..40 {
-        if let Ok(canon) = fs::canonicalize(&current) {
-            return canon.to_string_lossy().into_owned();
-        }
-        if let Ok(meta) = fs::symlink_metadata(&current)
+        if let Ok(meta) = fs::symlink_metadata(&cur_path)
             && meta.file_type().is_symlink()
-            && let Ok(target) = fs::read_link(&current)
         {
-            let next = if target.is_absolute() {
-                target
-            } else {
-                current
-                    .parent()
-                    .unwrap_or_else(|| Path::new("/"))
-                    .join(target)
-            };
-            current = PathBuf::from(normalize_lexical(&next));
-            continue;
+            hops += 1;
+            if hops > 40 {
+                return "<symlink-loop>".to_string();
+            }
+            if let Ok(target) = fs::read_link(&cur_path) {
+                resolved.pop();
+                if target.is_absolute() {
+                    resolved.clear();
+                }
+                let mut target_comps: Vec<OsString> = Vec::new();
+                for tc in target.components() {
+                    match tc {
+                        Component::Normal(s) => target_comps.push(s.to_os_string()),
+                        Component::ParentDir => target_comps.push(OsString::from("..")),
+                        _ => {}
+                    }
+                }
+                for tc in target_comps.into_iter().rev() {
+                    pending.push_front(tc);
+                }
+            }
         }
-        if let (Some(parent), Some(name)) = (current.parent(), current.file_name())
-            && let Ok(canon_parent) = fs::canonicalize(parent)
-        {
-            return canon_parent.join(name).to_string_lossy().into_owned();
-        }
-        break;
     }
-    current.to_string_lossy().into_owned()
+
+    build_path(&resolved).to_string_lossy().into_owned()
 }
 
 fn call_failed(rest: &str) -> bool {
-    rest.contains(") = -1 ")
+    rest.rfind(") = ")
+        .is_some_and(|idx| rest[idx + 4..].starts_with("-1 "))
 }
 
 fn call_enoent(rest: &str) -> bool {
-    rest.contains(") = -1 ENOENT")
+    rest.rfind(") = ")
+        .is_some_and(|idx| rest[idx + 4..].starts_with("-1 ENOENT"))
 }
 
 fn is_write_flags(rest: &str) -> bool {
@@ -636,30 +681,30 @@ fn split_args_top_level(rest: &str) -> Vec<&str> {
     parts
 }
 
-fn resolve_nth_at_pair(rest: &str, fd_arg_idx: usize, cwd: &Path) -> Option<String> {
+fn join_nth_at_pair(rest: &str, fd_arg_idx: usize, cwd: &Path) -> Option<PathBuf> {
     let args = split_args_top_level(rest);
     let fd_arg = args.get(fd_arg_idx)?;
     let path_arg = args.get(fd_arg_idx + 1)?;
     let raw_path = extract_first_quoted(path_arg)?;
     if raw_path.starts_with('/') {
-        return Some(normalize_lexical(Path::new(&raw_path)));
+        return Some(PathBuf::from(raw_path));
     }
     let base: PathBuf = extract_fd_annotation(fd_arg)
         .map(PathBuf::from)
         .unwrap_or_else(|| cwd.to_path_buf());
-    Some(resolve_against_base(&raw_path, &base))
+    Some(base.join(raw_path))
 }
 
-fn resolve_at_path(rest: &str, cwd: &Path) -> Option<String> {
-    resolve_nth_at_pair(rest, 0, cwd)
+fn join_at_path(rest: &str, cwd: &Path) -> Option<PathBuf> {
+    join_nth_at_pair(rest, 0, cwd)
 }
 
-pub fn resolve_against_base(raw_path: &str, base: &Path) -> String {
+fn join_against_base(raw_path: &str, base: &Path) -> PathBuf {
     let p = Path::new(raw_path);
     if p.is_absolute() {
-        normalize_lexical(p)
+        p.to_path_buf()
     } else {
-        normalize_lexical(&base.join(p))
+        base.join(p)
     }
 }
 
@@ -739,7 +784,7 @@ fn extract_all_quoted(s: &str) -> Vec<String> {
 
 /// Extracts network endpoints from strace sockaddr structs ONLY (matching `sa_family=...` so
 /// payload text containing `"AF_INET"` never causes false positives).
-fn extract_sockaddr_endpoints(rest: &str, canonical_root: &Path) -> Vec<String> {
+fn extract_sockaddr_endpoints(rest: &str, cwd: &Path, canonical_root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(idx) = rest.find("sa_family=AF_INET6") {
         let sec = &rest[idx..];
@@ -761,10 +806,15 @@ fn extract_sockaddr_endpoints(rest: &str, canonical_root: &Path) -> Vec<String> 
         out.push(format!("AF_INET:{}:{}", ip, port));
     } else if let Some(idx) = rest.find("sa_family=AF_UNIX") {
         let sec = &rest[idx..];
-        if let Some(sun) = extract_first_quoted(sec)
-            && is_external_unix_socket(&sun, canonical_root)
-        {
-            out.push(format!("AF_UNIX:{}", sun));
+        if let Some(sun) = extract_first_quoted(sec) {
+            if sun.starts_with('@') || sun.starts_with('\0') {
+                out.push(format!("AF_UNIX:{}", sun));
+            } else if !sun.is_empty() && sun != "/var/run/nscd/socket" {
+                let real = resolve_left_to_right(&sun, cwd, false);
+                if is_external_unix_socket(&real, canonical_root) {
+                    out.push(format!("AF_UNIX:{}", real));
+                }
+            }
         }
     } else if rest.contains("sa_family=AF_PACKET") {
         out.push("AF_PACKET".to_string());

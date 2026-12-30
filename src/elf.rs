@@ -465,10 +465,13 @@ fn parse_dynamic_libs(
         return Ok((Vec::new(), Vec::new()));
     }
 
+    // Match glibc ld.so behavior: map DT_STRTAB across the enclosing PT_LOAD segment without
+    // letting a forged/tiny DT_STRSZ truncate dynamic library names, AND fail closed if DT_STRSZ
+    // claims a smaller size than any referenced string.
     let dynstr: Option<&[u8]> = if let Some(s) = provided_dynstr {
         Some(s)
     } else if let Some(vaddr) = dt_strtab_vaddr {
-        vaddr_to_file_slice(vaddr, dt_strsz, loads, data)
+        vaddr_to_file_slice(vaddr, None, loads, data)
     } else {
         None
     };
@@ -485,10 +488,24 @@ fn parse_dynamic_libs(
         return Ok((unres, Vec::new()));
     };
 
+    let check_strsz = |idx: usize, len: usize| -> Result<(), String> {
+        if let Some(sz) = dt_strsz {
+            let end_pos = (idx as u64).saturating_add(len as u64);
+            if end_pos >= sz {
+                return Err(format!(
+                    "malformed ELF: DT_STRSZ ({}) truncates dynamic string at offset {} (len {})",
+                    sz, idx, len
+                ));
+            }
+        }
+        Ok(())
+    };
+
     let mut libs = Vec::new();
     for noff in single_lib_offsets {
         if let Ok(idx) = usize::try_from(noff) {
             let name = read_cstr(strtab, idx);
+            check_strsz(idx, name.len())?;
             if !name.is_empty() {
                 libs.push(name);
             } else {
@@ -499,6 +516,7 @@ fn parse_dynamic_libs(
     for noff in colon_lib_offsets {
         if let Ok(idx) = usize::try_from(noff) {
             let raw = read_cstr(strtab, idx);
+            check_strsz(idx, raw.len())?;
             if raw.is_empty() {
                 libs.push(format!("<empty-dt-audit:{}>", noff));
             } else {
@@ -512,6 +530,7 @@ fn parse_dynamic_libs(
     for roff in rpath_offsets {
         if let Ok(idx) = usize::try_from(roff) {
             let raw = read_cstr(strtab, idx);
+            check_strsz(idx, raw.len())?;
             if !raw.is_empty() {
                 rpaths.push(raw);
             }

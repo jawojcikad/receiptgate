@@ -18,18 +18,11 @@ fi
 if [ "$VERSION" = "latest" ]; then
     BASE_URL="https://github.com/${REPO}/releases/latest/download"
 else
-    case "$VERSION" in
-        v[0-9]*.[0-9]*.[0-9]*)
-            if ! printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
-                echo "error: invalid RECEIPTGATE_VERSION '${VERSION}' (expected 'latest' or semver tag like 'v0.2.4')." >&2
-                exit 1
-            fi
-            ;;
-        *)
-            echo "error: invalid RECEIPTGATE_VERSION '${VERSION}' (expected 'latest' or semver tag like 'v0.2.4')." >&2
-            exit 1
-            ;;
-    esac
+    LINE_COUNT="$(printf '%s\n' "$VERSION" | wc -l | tr -d ' ')"
+    if [ "$LINE_COUNT" -ne 1 ] || printf '%s' "$VERSION" | grep -q "$(printf '\r')" || ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+        echo "error: invalid RECEIPTGATE_VERSION '${VERSION}' (expected 'latest' or semver tag like 'v0.2.4')." >&2
+        exit 1
+    fi
     BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
 
