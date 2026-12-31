@@ -379,9 +379,10 @@ pub fn inspect_elf64_bytes(display_path: &str, data: &[u8]) -> Result<ElfReport,
         }
     }
 
-    // Authoritatively parse PT_DYNAMIC via PT_LOAD p_vaddr mapping (matching glibc ld.so!)
+    // Authoritatively parse PT_DYNAMIC via PT_LOAD p_vaddr mapping across the enclosing PT_LOAD
+    // segment until DT_NULL (matching glibc ld.so, immune to p_filesz/p_memsz truncation!),
     // AND fail closed if PT_DYNAMIC.p_offset disagrees with its PT_LOAD-mapped offset.
-    let (needed_libs, rpaths) = if let Some((dyn_off, dyn_vaddr, dyn_sz, dyn_memsz)) = pt_dynamic {
+    let (needed_libs, rpaths) = if let Some((dyn_off, dyn_vaddr, _dyn_sz, _dyn_memsz)) = pt_dynamic {
         if load_segments.is_empty() {
             return Err("malformed ELF: PT_DYNAMIC present without PT_LOAD segments".into());
         }
@@ -398,11 +399,7 @@ pub fn inspect_elf64_bytes(display_path: &str, data: &[u8]) -> Result<ElfReport,
                 dyn_off, mapped_off
             ));
         }
-        let eff_sz = usize::try_from(dyn_memsz)
-            .unwrap_or(dyn_sz)
-            .max(dyn_sz)
-            .min(mapped_avail);
-        parse_dynamic_libs(data, end, mapped_off, eff_sz, None, &load_segments)?
+        parse_dynamic_libs(data, end, mapped_off, mapped_avail, None, &load_segments)?
     } else if let Some((dyn_off, dyn_sz, link_idx)) = sec_dynamic
         && let Some(&(_, SHT_STRTAB, str_off, str_sz, _)) = sections.get(link_idx)
         && let (Ok(so), Ok(ssz)) = (usize::try_from(str_off), usize::try_from(str_sz))
@@ -474,11 +471,11 @@ fn parse_dynamic_libs(
         }
     }
 
-    // Fail closed if dynamic table exceeds MAX_DYN_ENTRIES without DT_NULL (prevents truncation bypass!)
-    if total_slots > MAX_DYN_ENTRIES && !saw_dt_null {
+    // Fail closed if dynamic table never terminated with DT_NULL (prevents truncation bypass!)
+    if !saw_dt_null {
         return Err(format!(
-            "malformed ELF: dynamic table exceeded {} entries without DT_NULL",
-            MAX_DYN_ENTRIES
+            "malformed ELF: dynamic table lacked DT_NULL terminator (scanned {} of {} slots)",
+            count, total_slots
         ));
     }
 

@@ -362,15 +362,12 @@ pub fn parse_strace_text_opts(
         } else if call.starts_with("listen(") {
             total_events += 1;
             network_connects.insert("listen(socket)".to_string());
-        } else if let Some(rest) = call
-            .strip_prefix("openat(")
-            .or_else(|| call.strip_prefix("openat2("))
-        {
+        } else if let Some(rest) = call.strip_prefix("openat(") {
             total_events += 1;
             if is_write_flags(rest)
                 && let Some(joined) = join_at_path(rest, cwd)
             {
-                let follow = !rest.contains("O_NOFOLLOW");
+                let follow = !arg_contains_flag(rest, 2, "O_NOFOLLOW");
                 record_write(
                     joined,
                     extract_return_fd_annotation(rest),
@@ -378,12 +375,45 @@ pub fn parse_strace_text_opts(
                     &sim_symlinks,
                 );
             }
+        } else if let Some(rest) = call.strip_prefix("openat2(") {
+            total_events += 1;
+            if is_write_flags(rest) {
+                let follow = !arg_contains_flag(rest, 2, "O_NOFOLLOW");
+                let in_root = arg_contains_flag(rest, 2, "RESOLVE_IN_ROOT");
+                let joined_opt = if in_root {
+                    let args = split_args_top_level(rest);
+                    let fd_base = args.first().and_then(|a| extract_fd_annotation(a));
+                    let raw_p = args.get(1).and_then(|a| extract_first_quoted_os(a));
+                    match (fd_base, raw_p) {
+                        (Some(base), Some(p)) => {
+                            let stripped = p.as_bytes();
+                            let rel = stripped
+                                .iter()
+                                .position(|&b| b != b'/')
+                                .map(|idx| OsString::from_vec(stripped[idx..].to_vec()))
+                                .unwrap_or_default();
+                            Some(PathBuf::from(base).join(rel))
+                        }
+                        _ => join_at_path(rest, cwd),
+                    }
+                } else {
+                    join_at_path(rest, cwd)
+                };
+                if let Some(joined) = joined_opt {
+                    record_write(
+                        joined,
+                        extract_return_fd_annotation(rest),
+                        follow,
+                        &sim_symlinks,
+                    );
+                }
+            }
         } else if let Some(rest) = call.strip_prefix("open(") {
             total_events += 1;
             if is_write_flags(rest)
                 && let Some(path) = extract_first_quoted_os(rest)
             {
-                let follow = !rest.contains("O_NOFOLLOW");
+                let follow = !arg_contains_flag(rest, 1, "O_NOFOLLOW");
                 record_write(
                     join_against_base_os(Path::new(&path), cwd),
                     extract_return_fd_annotation(rest),
@@ -476,24 +506,50 @@ pub fn parse_strace_text_opts(
         } else if let Some(rest) = call
             .strip_prefix("mkdirat(")
             .or_else(|| call.strip_prefix("mknodat("))
-            .or_else(|| call.strip_prefix("fchmodat("))
-            .or_else(|| call.strip_prefix("fchmodat2("))
-            .or_else(|| call.strip_prefix("fchownat("))
             .or_else(|| call.strip_prefix("futimesat("))
+        {
+            total_events += 1;
+            if let Some(joined) = join_at_path(rest, cwd) {
+                record_write(joined, None, true, &sim_symlinks);
+            }
+        } else if let Some(rest) = call
+            .strip_prefix("fchmodat(")
+            .or_else(|| call.strip_prefix("fchmodat2("))
             .or_else(|| call.strip_prefix("utimensat("))
         {
             total_events += 1;
-            let follow = !rest.contains("AT_SYMLINK_NOFOLLOW");
+            let follow = !arg_contains_flag(rest, 3, "AT_SYMLINK_NOFOLLOW");
             if let Some(joined) = join_at_path(rest, cwd) {
                 record_write(joined, None, follow, &sim_symlinks);
             } else if let Some(fd_path) = extract_fd_annotation(rest) {
                 // utimensat(fd<path>, NULL, ...) (futimens!)
                 record_write(PathBuf::from(fd_path), None, true, &sim_symlinks);
             }
-        } else if let Some(rest) = call
-            .strip_prefix("rename(")
-            .or_else(|| call.strip_prefix("link("))
-        {
+        } else if let Some(rest) = call.strip_prefix("fchownat(") {
+            total_events += 1;
+            let follow = !arg_contains_flag(rest, 4, "AT_SYMLINK_NOFOLLOW");
+            if let Some(joined) = join_at_path(rest, cwd) {
+                record_write(joined, None, follow, &sim_symlinks);
+            }
+        } else if let Some(rest) = call.strip_prefix("rename(") {
+            total_events += 1;
+            let paths = extract_all_quoted_os(rest);
+            for path in &paths {
+                record_write(
+                    join_against_base_os(Path::new(path), cwd),
+                    None,
+                    false,
+                    &sim_symlinks,
+                );
+            }
+            if !call_failed(rest)
+                && let (Some(old_p), Some(new_p)) = (paths.first(), paths.get(1))
+            {
+                let old_j = join_against_base_os(Path::new(old_p), cwd);
+                let new_j = join_against_base_os(Path::new(new_p), cwd);
+                update_sim_symlinks_on_rename(&mut sim_symlinks, &old_j, &new_j);
+            }
+        } else if let Some(rest) = call.strip_prefix("link(") {
             total_events += 1;
             for path in extract_all_quoted_os(rest) {
                 record_write(
@@ -543,15 +599,22 @@ pub fn parse_strace_text_opts(
             .or_else(|| call.strip_prefix("renameat2("))
         {
             total_events += 1;
-            if let Some(r1) = join_nth_at_pair(rest, 0, cwd) {
-                record_write(r1, None, false, &sim_symlinks);
+            let r1 = join_nth_at_pair(rest, 0, cwd);
+            let r2 = join_nth_at_pair(rest, 2, cwd);
+            if let Some(ref p1) = r1 {
+                record_write(p1.clone(), None, false, &sim_symlinks);
             }
-            if let Some(r2) = join_nth_at_pair(rest, 2, cwd) {
-                record_write(r2, None, false, &sim_symlinks);
+            if let Some(ref p2) = r2 {
+                record_write(p2.clone(), None, false, &sim_symlinks);
+            }
+            if !call_failed(rest)
+                && let (Some(old_j), Some(new_j)) = (r1, r2)
+            {
+                update_sim_symlinks_on_rename(&mut sim_symlinks, &old_j, &new_j);
             }
         } else if let Some(rest) = call.strip_prefix("linkat(") {
             total_events += 1;
-            let follow_src = rest.contains("AT_SYMLINK_FOLLOW");
+            let follow_src = arg_contains_flag(rest, 4, "AT_SYMLINK_FOLLOW");
             if let Some(r1) = join_nth_at_pair(rest, 0, cwd) {
                 record_write(r1, None, follow_src, &sim_symlinks);
             }
@@ -730,6 +793,52 @@ pub fn resolve_left_to_right_os(
     resolve_left_to_right_os_with_links(raw_path, base, follow_proc_self, follow_final, None)
 }
 
+fn update_sim_symlinks_on_rename(
+    sim_symlinks: &mut HashMap<PathBuf, PathBuf>,
+    old_joined: &Path,
+    new_joined: &Path,
+) {
+    let old_res = resolve_left_to_right_os_with_links(
+        old_joined,
+        Path::new("/"),
+        false,
+        false,
+        Some(sim_symlinks),
+    );
+    let new_res = resolve_left_to_right_os_with_links(
+        new_joined,
+        Path::new("/"),
+        false,
+        false,
+        Some(sim_symlinks),
+    );
+    sim_symlinks.remove(&new_res);
+    if let Some(target) = sim_symlinks.remove(&old_res) {
+        sim_symlinks.insert(new_res.clone(), target);
+    }
+    // Also rewrite any simulated symlinks nested inside a renamed directory
+    let moved_children: Vec<(PathBuf, PathBuf)> = sim_symlinks
+        .keys()
+        .filter_map(|k| {
+            k.strip_prefix(&old_res)
+                .ok()
+                .filter(|rel| !rel.as_os_str().is_empty())
+                .map(|rel| (k.clone(), new_res.join(rel)))
+        })
+        .collect();
+    for (old_k, new_k) in moved_children {
+        if let Some(t) = sim_symlinks.remove(&old_k) {
+            sim_symlinks.insert(new_k, t);
+        }
+    }
+}
+
+fn arg_contains_flag(rest: &str, arg_idx: usize, flag: &str) -> bool {
+    split_args_top_level(rest)
+        .get(arg_idx)
+        .is_some_and(|a| a.contains(flag))
+}
+
 fn resolve_left_to_right_os_with_links(
     raw_path: &Path,
     base: &Path,
@@ -737,6 +846,8 @@ fn resolve_left_to_right_os_with_links(
     follow_final: bool,
     sim_links: Option<&HashMap<PathBuf, PathBuf>>,
 ) -> PathBuf {
+    // Under POSIX/Linux path_resolution(7), a trailing `/` forces dereferencing the final symlink!
+    let follow_final = follow_final || raw_path.as_os_str().as_bytes().ends_with(b"/");
     let joined = join_against_base_os(raw_path, base);
     let mut pending: VecDeque<OsString> = VecDeque::new();
     for comp in joined.components() {
@@ -1117,7 +1228,16 @@ fn extract_sockaddr_endpoints(
                 .unwrap_or("?");
             out.push(format!("AF_INET:{}:{}", ip, port));
         } else if after.starts_with("AF_UNIX") {
-            if let Some(sun) = extract_first_quoted_os(after) {
+            // strace prints abstract Unix sockets with `@` OUTSIDE the quotes: `sun_path=@"name"`!
+            let after_sp = after
+                .find("sun_path=")
+                .map(|idx| after[idx + "sun_path=".len()..].trim_start())
+                .unwrap_or(after);
+            if after_sp.starts_with("@\"") {
+                if let Some(sun) = extract_first_quoted_os(after_sp) {
+                    out.push(format!("AF_UNIX:@{}", sun.to_string_lossy()));
+                }
+            } else if let Some(sun) = extract_first_quoted_os(after_sp) {
                 let sun_b = sun.as_bytes();
                 if sun_b.first() == Some(&b'@') || sun_b.first() == Some(&0) {
                     out.push(format!("AF_UNIX:{}", sun.to_string_lossy()));

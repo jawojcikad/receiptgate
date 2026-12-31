@@ -189,10 +189,18 @@ mod linux_x86_64 {
         if !skip_bwrap_bootstrap {
             total_events += 1;
             let argv_os: Vec<OsString> = argv.iter().map(OsString::from).collect();
+            let init_tids: HashSet<libc::pid_t> = [root_pid].into_iter().collect();
             match fs::read_link(format!("/proc/{}/exe", root_pid)) {
                 Ok(p) => {
                     let root_exe = p.to_string_lossy().into_owned();
-                    record_exec_with_loader(root_pid, &root_exe, &argv_os, false, &mut execs);
+                    record_exec_with_loader(
+                        root_pid,
+                        &root_exe,
+                        &argv_os,
+                        false,
+                        &init_tids,
+                        &mut execs,
+                    );
                 }
                 Err(_) => {
                     execs.insert("<unreadable-proc-exe>".to_string());
@@ -364,6 +372,7 @@ mod linux_x86_64 {
                             skip_bwrap_bootstrap,
                             &mut active_audit,
                             bwrap_pid,
+                            &known_tids,
                             &mut pending_exec,
                             &mut execs,
                             &mut network_connects,
@@ -400,7 +409,33 @@ mod linux_x86_64 {
                         if skip_bwrap_bootstrap && bwrap_pid != Some(tid) {
                             active_audit = true;
                         }
-                        let invoked_list = pending_exec.remove(&tid).unwrap_or_default();
+                        // On multithreaded execve(), Linux changes TID -> TGID and supplies the
+                        // former thread's TID via PTRACE_GETEVENTMSG — merge both pending entries!
+                        let mut former_tid_raw: libc::c_ulong = 0;
+                        let former_tid = if unsafe {
+                            libc::ptrace(
+                                libc::PTRACE_GETEVENTMSG,
+                                tid,
+                                0,
+                                &mut former_tid_raw as *mut libc::c_ulong,
+                            )
+                        } == 0
+                            && former_tid_raw > 0
+                        {
+                            Some(former_tid_raw as libc::pid_t)
+                        } else {
+                            None
+                        };
+                        let mut invoked_list = pending_exec.remove(&tid).unwrap_or_default();
+                        if let Some(ft) = former_tid
+                            && ft != tid
+                        {
+                            if let Some(mut extra) = pending_exec.remove(&ft) {
+                                invoked_list.append(&mut extra);
+                            }
+                            known_tids.remove(&ft);
+                            initial_stop_seen.remove(&ft);
+                        }
                         if active_audit && bwrap_pid != Some(tid) {
                             total_events += 1;
                             for inv in invoked_list {
@@ -415,6 +450,7 @@ mod linux_x86_64 {
                                         &exe_s,
                                         &cmdline,
                                         skip_bwrap_bootstrap,
+                                        &known_tids,
                                         &mut execs,
                                     );
                                 }
@@ -508,6 +544,7 @@ mod linux_x86_64 {
         exe: &str,
         argv: &[OsString],
         use_proc_root: bool,
+        known_tids: &HashSet<libc::pid_t>,
         execs: &mut BTreeSet<String>,
     ) {
         execs.insert(exe.to_string());
@@ -515,7 +552,13 @@ mod linux_x86_64 {
             if let Some(target) = extract_loader_target_os(argv) {
                 match resolve_for_tid(tid, AT_FDCWD_I32, &target) {
                     Ok(joined) => {
-                        match resolve_tracee_hop_by_hop(tid, &joined, true, use_proc_root) {
+                        match resolve_tracee_hop_by_hop(
+                            tid,
+                            &joined,
+                            true,
+                            use_proc_root,
+                            known_tids,
+                        ) {
                             TraceeResolution::SafeStdioPipe => {
                                 execs.insert("<unresolvable-fd-exec:stdio>".to_string());
                             }
@@ -566,6 +609,7 @@ mod linux_x86_64 {
         skip_bwrap_bootstrap: bool,
         active_audit: &mut bool,
         bwrap_pid: Option<libc::pid_t>,
+        known_tids: &HashSet<libc::pid_t>,
         pending_exec: &mut HashMap<libc::pid_t, Vec<String>>,
         execs: &mut BTreeSet<String>,
         network_connects: &mut BTreeSet<String>,
@@ -605,7 +649,13 @@ mod linux_x86_64 {
                     match resolve_for_tid(tid, AT_FDCWD_I32, &raw) {
                         Ok(joined) => {
                             paths.push(joined.to_string_lossy().into_owned());
-                            match resolve_tracee_hop_by_hop(tid, &joined, true, use_proc_root) {
+                            match resolve_tracee_hop_by_hop(
+                                tid,
+                                &joined,
+                                true,
+                                use_proc_root,
+                                known_tids,
+                            ) {
                                 TraceeResolution::SafeStdioPipe => {
                                     paths.push("<unresolvable-fd-exec:stdio>".to_string());
                                 }
@@ -642,7 +692,13 @@ mod linux_x86_64 {
                         Ok(joined) => {
                             paths.push(joined.to_string_lossy().into_owned());
                             let follow = (flags & libc::AT_SYMLINK_NOFOLLOW) == 0;
-                            match resolve_tracee_hop_by_hop(tid, &joined, follow, use_proc_root) {
+                            match resolve_tracee_hop_by_hop(
+                                tid,
+                                &joined,
+                                follow,
+                                use_proc_root,
+                                known_tids,
+                            ) {
                                 TraceeResolution::SafeStdioPipe => {
                                     paths.push("<unresolvable-fd-exec:stdio>".to_string());
                                 }
@@ -713,6 +769,7 @@ mod linux_x86_64 {
                     info.args[2],
                     canonical_root,
                     use_proc_root,
+                    known_tids,
                 ) {
                     network_connects.insert(ep);
                 }
@@ -729,6 +786,7 @@ mod linux_x86_64 {
                     info.args[5],
                     canonical_root,
                     use_proc_root,
+                    known_tids,
                 ) {
                     network_connects.insert(ep);
                 }
@@ -739,6 +797,7 @@ mod linux_x86_64 {
                     info.args[1],
                     canonical_root,
                     use_proc_root,
+                    known_tids,
                     network_connects,
                     total_events,
                 );
@@ -758,6 +817,7 @@ mod linux_x86_64 {
                         elem_ptr,
                         canonical_root,
                         use_proc_root,
+                        known_tids,
                         network_connects,
                         total_events,
                     );
@@ -778,6 +838,7 @@ mod linux_x86_64 {
                         canonical_root,
                         allow_ephemeral_tmp,
                         use_proc_root,
+                        known_tids,
                         external_writes,
                     );
                 }
@@ -797,32 +858,63 @@ mod linux_x86_64 {
                         canonical_root,
                         allow_ephemeral_tmp,
                         use_proc_root,
+                        known_tids,
                         external_writes,
                     );
                 }
             }
             SYS_OPENAT2 => {
                 *total_events += 1;
-                let mut how_flags_bytes = [0u8; 8];
-                let flags = if read_remote_bytes(tid, info.args[2], &mut how_flags_bytes) {
-                    u64::from_ne_bytes(how_flags_bytes) as i32
-                } else {
-                    libc::O_WRONLY
-                };
+                const RESOLVE_IN_ROOT: u64 = 0x10;
+                let mut how_buf = [0u8; 24];
+                if !read_remote_bytes(tid, info.args[2], &mut how_buf) {
+                    external_writes.insert("<unreadable-openat2-how>".to_string());
+                    return;
+                }
+                let flags = u64::from_ne_bytes(how_buf[0..8].try_into().unwrap()) as i32;
+                let resolve = u64::from_ne_bytes(how_buf[16..24].try_into().unwrap());
                 if is_open_write_flags(flags)
                     && let Some(p) = read_remote_cstr(tid, info.args[1])
                 {
+                    let dirfd = info.args[0] as i32;
                     let follow = (flags & libc::O_NOFOLLOW) == 0;
-                    check_external_write(
-                        tid,
-                        info.args[0] as i32,
-                        &p,
-                        follow,
-                        canonical_root,
-                        allow_ephemeral_tmp,
-                        use_proc_root,
-                        external_writes,
-                    );
+                    if (resolve & RESOLVE_IN_ROOT) != 0 && dirfd != AT_FDCWD_I32 {
+                        // Under RESOLVE_IN_ROOT, leading `/` and `..` are rooted at dirfd!
+                        match fs::read_link(format!("/proc/{}/fd/{}", tid, dirfd)) {
+                            Ok(base) => {
+                                let raw_b = p.as_bytes();
+                                let trimmed = raw_b
+                                    .iter()
+                                    .position(|&b| b != b'/')
+                                    .map(|idx| OsString::from_vec(raw_b[idx..].to_vec()))
+                                    .unwrap_or_default();
+                                if is_external_write_path_os(
+                                    &base,
+                                    canonical_root,
+                                    allow_ephemeral_tmp,
+                                ) {
+                                    external_writes
+                                        .insert(base.join(&trimmed).to_string_lossy().into_owned());
+                                }
+                            }
+                            Err(_) => {
+                                external_writes
+                                    .insert(format!("<unreadable-proc-fd:tid={},fd={}>", tid, dirfd));
+                            }
+                        }
+                    } else {
+                        check_external_write(
+                            tid,
+                            dirfd,
+                            &p,
+                            follow,
+                            canonical_root,
+                            allow_ephemeral_tmp,
+                            use_proc_root,
+                            known_tids,
+                            external_writes,
+                        );
+                    }
                 }
             }
             SYS_CREAT | SYS_TRUNCATE | SYS_MKDIR | SYS_RMDIR | SYS_CHMOD | SYS_CHOWN
@@ -837,6 +929,7 @@ mod linux_x86_64 {
                         canonical_root,
                         allow_ephemeral_tmp,
                         use_proc_root,
+                        known_tids,
                         external_writes,
                     );
                 }
@@ -852,6 +945,7 @@ mod linux_x86_64 {
                         canonical_root,
                         allow_ephemeral_tmp,
                         use_proc_root,
+                        known_tids,
                         external_writes,
                     );
                 }
@@ -877,6 +971,7 @@ mod linux_x86_64 {
                         canonical_root,
                         allow_ephemeral_tmp,
                         use_proc_root,
+                        known_tids,
                         external_writes,
                     );
                 }
@@ -892,6 +987,7 @@ mod linux_x86_64 {
                         canonical_root,
                         allow_ephemeral_tmp,
                         use_proc_root,
+                        known_tids,
                         external_writes,
                     );
                 }
@@ -908,6 +1004,7 @@ mod linux_x86_64 {
                         canonical_root,
                         allow_ephemeral_tmp,
                         use_proc_root,
+                        known_tids,
                         external_writes,
                     );
                 }
@@ -924,6 +1021,7 @@ mod linux_x86_64 {
                         canonical_root,
                         allow_ephemeral_tmp,
                         use_proc_root,
+                        known_tids,
                         external_writes,
                     );
                 }
@@ -941,6 +1039,7 @@ mod linux_x86_64 {
                             canonical_root,
                             allow_ephemeral_tmp,
                             use_proc_root,
+                            known_tids,
                             external_writes,
                         );
                     }
@@ -967,6 +1066,7 @@ mod linux_x86_64 {
                             canonical_root,
                             allow_ephemeral_tmp,
                             use_proc_root,
+                            known_tids,
                             external_writes,
                         );
                     }
@@ -983,6 +1083,7 @@ mod linux_x86_64 {
                         canonical_root,
                         allow_ephemeral_tmp,
                         use_proc_root,
+                        known_tids,
                         external_writes,
                     );
                 }
@@ -998,6 +1099,7 @@ mod linux_x86_64 {
                         canonical_root,
                         allow_ephemeral_tmp,
                         use_proc_root,
+                        known_tids,
                         external_writes,
                     );
                 }
@@ -1013,6 +1115,7 @@ mod linux_x86_64 {
                         canonical_root,
                         allow_ephemeral_tmp,
                         use_proc_root,
+                        known_tids,
                         external_writes,
                     );
                 }
@@ -1025,6 +1128,7 @@ mod linux_x86_64 {
                         canonical_root,
                         allow_ephemeral_tmp,
                         use_proc_root,
+                        known_tids,
                         external_writes,
                     );
                 }
@@ -1041,6 +1145,7 @@ mod linux_x86_64 {
                         canonical_root,
                         allow_ephemeral_tmp,
                         use_proc_root,
+                        known_tids,
                         external_writes,
                     );
                 }
@@ -1053,6 +1158,7 @@ mod linux_x86_64 {
                         canonical_root,
                         allow_ephemeral_tmp,
                         use_proc_root,
+                        known_tids,
                         external_writes,
                     );
                 }
@@ -1066,6 +1172,7 @@ mod linux_x86_64 {
         msg_ptr: u64,
         canonical_root: &Path,
         use_proc_root: bool,
+        known_tids: &HashSet<libc::pid_t>,
         network_connects: &mut BTreeSet<String>,
         total_events: &mut usize,
     ) {
@@ -1075,9 +1182,14 @@ mod linux_x86_64 {
             let name_len = u32::from_ne_bytes(hdr[8..12].try_into().unwrap()) as u64;
             if name_ptr != 0 && name_len > 0 {
                 *total_events += 1;
-                if let Some(ep) =
-                    read_remote_sockaddr(tid, name_ptr, name_len, canonical_root, use_proc_root)
-                {
+                if let Some(ep) = read_remote_sockaddr(
+                    tid,
+                    name_ptr,
+                    name_len,
+                    canonical_root,
+                    use_proc_root,
+                    known_tids,
+                ) {
                     network_connects.insert(ep);
                 }
             }
@@ -1130,6 +1242,7 @@ mod linux_x86_64 {
         canonical_root: &Path,
         allow_ephemeral_tmp: bool,
         use_proc_root: bool,
+        known_tids: &HashSet<libc::pid_t>,
         external_writes: &mut BTreeSet<String>,
     ) {
         let joined = match resolve_for_tid(tid, dirfd, raw_path) {
@@ -1139,7 +1252,7 @@ mod linux_x86_64 {
                 return;
             }
         };
-        match resolve_tracee_hop_by_hop(tid, &joined, follow_final, use_proc_root) {
+        match resolve_tracee_hop_by_hop(tid, &joined, follow_final, use_proc_root, known_tids) {
             TraceeResolution::SafeStdioPipe => {}
             TraceeResolution::FailClosed(tag) => {
                 external_writes.insert(tag);
@@ -1152,15 +1265,49 @@ mod linux_x86_64 {
         }
     }
 
+    /// Maps an inner-namespace PID (e.g. `1` inside `bwrap --unshare-pid --as-pid-1`) to its
+    /// host TID via `/proc/<host_tid>/status` (`NSpid:`) so sandboxed `/proc/$$/fd/1` never
+    /// probes host PID 1.
+    fn resolve_ns_pid_to_host(
+        ns_pid_str: &str,
+        self_tid: libc::pid_t,
+        known_tids: &HashSet<libc::pid_t>,
+    ) -> Option<libc::pid_t> {
+        let check_tid = |host_tid: libc::pid_t| -> bool {
+            let Ok(status) = fs::read_to_string(format!("/proc/{}/status", host_tid)) else {
+                return false;
+            };
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("NSpid:") {
+                    if let Some(inner_pid) = rest.split_whitespace().last() {
+                        return inner_pid == ns_pid_str;
+                    }
+                    return false;
+                }
+            }
+            false
+        };
+        if check_tid(self_tid) {
+            return Some(self_tid);
+        }
+        known_tids
+            .iter()
+            .find(|&&t| t != self_tid && check_tid(t))
+            .copied()
+    }
+
     /// Strict left-to-right `path_resolution(7)` walker on raw `OsStr` bytes in the TRACEE's
     /// `/proc/<tid>` context (including `/proc/<tid>/root` when sandboxed, `/proc/<tid>/cwd`,
-    /// `/proc/<tid>/exe`, `/proc/<tid>/fd/<n>`, and `follow_final` semantics).
+    /// `/proc/<tid>/exe`, `/proc/<tid>/fd/<n>`, trailing-slash deref, and `follow_final` semantics).
     fn resolve_tracee_hop_by_hop(
         tid: libc::pid_t,
         start_path: &Path,
         follow_final: bool,
         use_proc_root: bool,
+        known_tids: &HashSet<libc::pid_t>,
     ) -> TraceeResolution {
+        // Under POSIX/Linux path_resolution(7), a trailing `/` forces dereferencing the final symlink!
+        let follow_final = follow_final || start_path.as_os_str().as_bytes().ends_with(b"/");
         let mut pending: VecDeque<OsString> = VecDeque::new();
         for comp in start_path.components() {
             match comp {
@@ -1172,6 +1319,7 @@ mod linux_x86_64 {
 
         let mut resolved: Vec<OsString> = Vec::new();
         let mut hops: usize = 0;
+        let mut proc_pid_is_host = false;
 
         let build_path = |parts: &[OsString]| -> PathBuf {
             let mut pb = PathBuf::from("/");
@@ -1201,12 +1349,15 @@ mod linux_x86_64 {
             }
             if comp == ".." {
                 resolved.pop();
+                if resolved.len() < 2 {
+                    proc_pid_is_host = false;
+                }
                 continue;
             }
 
             resolved.push(comp);
 
-            // Rewrite magic /dev/std*, /dev/fd, /proc/self, /proc/thread-self into /proc/<tid>/*
+            // Rewrite magic /dev/std*, /dev/fd, /proc/self, /proc/thread-self into host /proc/<tid>/*
             if resolved.len() == 2 && resolved[0] == "dev" {
                 let fd_opt = match resolved[1].to_str() {
                     Some("stdin") => Some("0"),
@@ -1220,11 +1371,13 @@ mod linux_x86_64 {
                     resolved.push(OsString::from(tid.to_string()));
                     resolved.push(OsString::from("fd"));
                     resolved.push(OsString::from(fd_num));
+                    proc_pid_is_host = true;
                 } else if resolved[1] == "fd" {
                     resolved.clear();
                     resolved.push(OsString::from("proc"));
                     resolved.push(OsString::from(tid.to_string()));
                     resolved.push(OsString::from("fd"));
+                    proc_pid_is_host = true;
                     continue;
                 }
             } else if resolved.len() == 2
@@ -1232,44 +1385,61 @@ mod linux_x86_64 {
                 && (resolved[1] == "self" || resolved[1] == "thread-self")
             {
                 resolved[1] = OsString::from(tid.to_string());
+                proc_pid_is_host = true;
                 continue;
             }
 
-            // Expand /proc/<pid>/{root,cwd,exe} in kernel context!
+            // Expand /proc/<pid>/{root,cwd,exe} in kernel context (mapping NS PIDs under --isolate!)
             if resolved.len() == 3
                 && resolved[0] == "proc"
                 && resolved[1]
                     .to_str()
                     .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
             {
+                let raw_pid = resolved[1].to_string_lossy().into_owned();
                 if resolved[2] == "root" {
                     resolved.clear();
+                    proc_pid_is_host = false;
                     continue;
                 }
                 if resolved[2] == "cwd" || resolved[2] == "exe" {
-                    let target_pid = resolved[1].to_string_lossy().into_owned();
+                    let host_pid = if use_proc_root && !proc_pid_is_host {
+                        match resolve_ns_pid_to_host(&raw_pid, tid, known_tids) {
+                            Some(ht) => ht.to_string(),
+                            None => {
+                                return TraceeResolution::FailClosed(format!(
+                                    "<unmapped-ns-pid:/proc/{}/{}>",
+                                    raw_pid,
+                                    resolved[2].to_string_lossy()
+                                ));
+                            }
+                        }
+                    } else {
+                        raw_pid.clone()
+                    };
                     let kind = resolved[2].to_string_lossy().into_owned();
-                    match fs::read_link(format!("/proc/{}/{}", target_pid, kind)) {
+                    match fs::read_link(format!("/proc/{}/{}", host_pid, kind)) {
                         Ok(link_target) => {
                             hops += 1;
                             if hops > 40 {
                                 return TraceeResolution::FailClosed("<symlink-loop>".to_string());
                             }
                             resolved.clear();
+                            proc_pid_is_host = false;
                             prepend_path(&mut pending, &link_target);
                             continue;
                         }
                         Err(_) => {
                             return TraceeResolution::FailClosed(format!(
                                 "<unreadable-proc-{}:/proc/{}/{}>",
-                                kind, target_pid, kind
+                                kind, raw_pid, kind
                             ));
                         }
                     }
                 }
             }
 
-            // Resolve /proc/<pid>/fd/<n> directly in kernel context
+            // Resolve /proc/<pid>/fd/<n> directly in kernel context (mapping NS PIDs under --isolate!)
             if resolved.len() == 4
                 && resolved[0] == "proc"
                 && resolved[2] == "fd"
@@ -1277,9 +1447,22 @@ mod linux_x86_64 {
                     .to_str()
                     .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
             {
-                let target_pid = resolved[1].to_string_lossy().into_owned();
+                let raw_pid = resolved[1].to_string_lossy().into_owned();
                 let fd_str = resolved[3].to_string_lossy().into_owned();
-                match fs::read_link(format!("/proc/{}/fd/{}", target_pid, fd_str)) {
+                let host_pid = if use_proc_root && !proc_pid_is_host {
+                    match resolve_ns_pid_to_host(&raw_pid, tid, known_tids) {
+                        Some(ht) => ht.to_string(),
+                        None => {
+                            return TraceeResolution::FailClosed(format!(
+                                "<unmapped-ns-pid:/proc/{}/fd/{}>",
+                                raw_pid, fd_str
+                            ));
+                        }
+                    }
+                } else {
+                    raw_pid.clone()
+                };
+                match fs::read_link(format!("/proc/{}/fd/{}", host_pid, fd_str)) {
                     Ok(link_target) => {
                         let lt_bytes = link_target.as_os_str().as_bytes();
                         if pending.is_empty()
@@ -1297,13 +1480,14 @@ mod linux_x86_64 {
                             return TraceeResolution::FailClosed("<symlink-loop>".to_string());
                         }
                         resolved.clear();
+                        proc_pid_is_host = false;
                         prepend_path(&mut pending, &link_target);
                         continue;
                     }
                     Err(_) => {
                         return TraceeResolution::FailClosed(format!(
                             "<unreadable-proc-fd:/proc/{}/fd/{}>",
-                            target_pid, fd_str
+                            raw_pid, fd_str
                         ));
                     }
                 }
@@ -1458,6 +1642,7 @@ mod linux_x86_64 {
         len: u64,
         canonical_root: &Path,
         use_proc_root: bool,
+        known_tids: &HashSet<libc::pid_t>,
     ) -> Option<String> {
         if addr == 0 || len < 2 {
             return None;
@@ -1481,15 +1666,22 @@ mod linux_x86_64 {
         } else if family == libc::AF_UNIX && read_len > 2 {
             let path_bytes = &buf[2..read_len];
             if path_bytes[0] == 0 {
-                let end = path_bytes[1..]
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(path_bytes.len() - 1);
-                if end == 0 {
-                    return None;
+                // Linux abstract Unix sockets are length-delimited (NOT NUL-terminated!):
+                // leading/embedded NUL bytes like `\0\0name` are valid abstract names!
+                if path_bytes.len() <= 1 {
+                    return None; // autobind
                 }
-                let sun = format!("@{}", String::from_utf8_lossy(&path_bytes[1..1 + end]));
-                return Some(format!("AF_UNIX:{}", sun));
+                let mut formatted = String::with_capacity(path_bytes.len());
+                for &b in &path_bytes[1..] {
+                    if b == 0 {
+                        formatted.push_str("\\0");
+                    } else if b.is_ascii_graphic() || b == b' ' {
+                        formatted.push(b as char);
+                    } else {
+                        formatted.push_str(&format!("\\x{:02x}", b));
+                    }
+                }
+                return Some(format!("AF_UNIX:@{}", formatted));
             }
             let end = path_bytes
                 .iter()
@@ -1501,7 +1693,13 @@ mod linux_x86_64 {
             }
             let sun_os = OsString::from_vec(raw_bytes.to_vec());
             match resolve_for_tid(tid, AT_FDCWD_I32, &sun_os) {
-                Ok(joined) => match resolve_tracee_hop_by_hop(tid, &joined, true, use_proc_root) {
+                Ok(joined) => match resolve_tracee_hop_by_hop(
+                    tid,
+                    &joined,
+                    true,
+                    use_proc_root,
+                    known_tids,
+                ) {
                     TraceeResolution::SafeStdioPipe => None,
                     TraceeResolution::FailClosed(tag) => Some(format!("AF_UNIX:{}", tag)),
                     TraceeResolution::Path(real) => {

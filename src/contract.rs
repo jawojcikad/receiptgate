@@ -687,7 +687,7 @@ pub fn evaluate_ensures(
             let bad: Vec<&String> = report
                 .needed_libs
                 .iter()
-                .filter(|lib| !allow.is_match(lib.as_str()))
+                .filter(|lib| lib.starts_with('<') || !allow.is_match(lib.as_str()))
                 .collect();
             if !bad.is_empty() {
                 failures.push(format!("disallowed DT_NEEDED libs: {:?}", bad));

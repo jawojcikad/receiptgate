@@ -55,6 +55,16 @@ pub fn short_hex(s: &str, max_chars: usize) -> &str {
     }
 }
 
+pub fn generate_ephemeral_signing_key() -> io::Result<(SigningKey, String)> {
+    let mut seed = [0u8; 32];
+    let mut urandom = File::open("/dev/urandom")?;
+    urandom.read_exact(&mut seed)?;
+    let sk = SigningKey::from_bytes(&seed);
+    let vk = sk.verifying_key();
+    let pub_text = format!("{}{}\n", PUBLIC_PREFIX, hex::encode(vk.to_bytes()));
+    Ok((sk, pub_text))
+}
+
 pub fn generate_keypair() -> io::Result<(String, String)> {
     let mut seed = [0u8; 32];
     let mut urandom = File::open("/dev/urandom")?;

@@ -152,11 +152,19 @@ runs:
         PR_MD="${STEP_DIR}/pr.md"
         PUB_OUT="${KEY_DIR}/action.pub"
         trap 'rm -f "${KEY_DIR}/action.priv"' EXIT
-        receiptgate keygen --out-dir "$KEY_DIR" --name action --force
 
-        ARGS=(run --sign-key "${KEY_DIR}/action.priv" --out "$RG_OUT" --pr-comment "$PR_MD")
+        HELP_TXT="$(receiptgate --help 2>/dev/null || true)"
+        ARGS=(run --out "$RG_OUT" --pr-comment "$PR_MD")
+        if printf '%s' "$HELP_TXT" | grep -q -- '--ephemeral-pubkey-out'; then
+          # Generate Ed25519 signing key strictly in memory (never written to disk!)
+          mkdir -p "$KEY_DIR"
+          ARGS+=(--ephemeral-pubkey-out "$PUB_OUT")
+        else
+          receiptgate keygen --out-dir "$KEY_DIR" --name action --force
+          ARGS+=(--sign-key "${KEY_DIR}/action.priv")
+        fi
         SUPPORTS_COMMENT_ID="false"
-        if receiptgate --help 2>/dev/null | grep -q -- '--comment-id'; then
+        if printf '%s' "$HELP_TXT" | grep -q -- '--comment-id'; then
           ARGS+=(--comment-id "$RG_COMMENT_ID")
           SUPPORTS_COMMENT_ID="true"
         fi

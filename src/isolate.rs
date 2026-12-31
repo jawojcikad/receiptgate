@@ -183,6 +183,24 @@ pub fn wrap_with_bwrap(
             cmd.push("/dev/null".to_string());
             cmd.push(rg_str.clone());
             masked_paths.push(rg_str);
+        } else if meta.file_type().is_symlink()
+            && let Ok(canon) = std::fs::canonicalize(&rg_path)
+            && (canon.starts_with(workspace)
+                || all_ro_paths.iter().any(|r| canon.starts_with(r)))
+        {
+            let c_str = canon.to_string_lossy().into_owned();
+            if !masked_paths.contains(&c_str) {
+                if canon.is_dir() {
+                    cmd.push("--tmpfs".to_string());
+                    cmd.push(c_str.clone());
+                    masked_paths.push(c_str);
+                } else if canon.is_file() {
+                    cmd.push("--ro-bind".to_string());
+                    cmd.push("/dev/null".to_string());
+                    cmd.push(c_str.clone());
+                    masked_paths.push(c_str);
+                }
+            }
         }
     }
 

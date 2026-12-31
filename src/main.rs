@@ -12,7 +12,9 @@ use contract::{
     Contract, evaluate_budget, evaluate_ensures, evaluate_requires, preset_contract_toml,
     run_oracles,
 };
-use crypto::{generate_keypair, load_signing_key, random_hex, short_hex};
+use crypto::{
+    generate_ephemeral_signing_key, generate_keypair, load_signing_key, random_hex, short_hex,
+};
 use isolate::wrap_with_bwrap;
 use ptrace_tracer::{native_ptrace_supported, run_ptrace_measured};
 use receipt::{
@@ -90,6 +92,7 @@ SUBCOMMANDS:
           --pr-comment <path>   Optional compact collapsible GitHub PR Proof Block Markdown path
           --comment-id <id>     Optional PR comment marker ID ([A-Za-z0-9._-]+, max 64 chars)
           --sign-key <path>     Ed25519 secret key to sign the receipt
+          --ephemeral-pubkey-out <path>  Generate an in-memory Ed25519 keypair (secret never written to disk) and save pubkey to <path>
           --isolate             Run inside air-gapped Linux namespaces (bwrap: ro mounts, unshare-net, clearenv)
           --trace               Enable kernel syscall audit (default tracer: native ptrace on Linux x86_64)
           --tracer <mode>       Syscall tracer backend: auto | ptrace | strace (default: auto)
@@ -287,6 +290,7 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
     let mut pr_comment_path: Option<PathBuf> = None;
     let mut comment_id: Option<String> = None;
     let mut sign_key_path: Option<PathBuf> = None;
+    let mut ephemeral_pubkey_out: Option<PathBuf> = None;
     let mut force_isolate = false;
     let mut force_trace = false;
     let mut no_trace = false;
@@ -359,6 +363,12 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
                     args.get(i).ok_or("--sign-key requires a path")?,
                 ));
             }
+            "--ephemeral-pubkey-out" => {
+                i += 1;
+                ephemeral_pubkey_out = Some(PathBuf::from(
+                    args.get(i).ok_or("--ephemeral-pubkey-out requires a path")?,
+                ));
+            }
             "--isolate" => force_isolate = true,
             "--trace" => force_trace = true,
             "--tracer" => {
@@ -390,6 +400,9 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
     if explicit_contract && preset_name.is_some() {
         return Err("cannot specify both --contract and --preset".into());
     }
+    if sign_key_path.is_some() && ephemeral_pubkey_out.is_some() {
+        return Err("cannot specify both --sign-key and --ephemeral-pubkey-out".into());
+    }
 
     let workspace = fs::canonicalize(&workspace)
         .map_err(|e| format!("invalid workspace {}: {}", workspace.display(), e))?;
@@ -404,16 +417,19 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
         }
         Contract::load(&contract_path)?
     };
-    let signing_key = match &sign_key_path {
-        Some(p) => Some(load_signing_key(p)?),
-        None => None,
+    let (signing_key, ephemeral_pub_text) = match (&sign_key_path, &ephemeral_pubkey_out) {
+        (Some(p), None) => (Some(load_signing_key(p)?), None),
+        (None, Some(_)) => {
+            let (sk, pub_txt) = generate_ephemeral_signing_key()
+                .map_err(|e| format!("failed to generate ephemeral Ed25519 key: {}", e))?;
+            (Some(sk), Some(pub_txt))
+        }
+        _ => (None, None),
     };
 
-    // Exclude receipt/summary output files that reside inside workspace so writing them
-    // after post_snapshot never triggers false workspace drift during `verify --check-workspace`.
-    // Resolve canonical ancestor paths (catching symlinked workspace prefixes like `/tmp/link_to_ws/...`),
-    // reject `..` through symlinks, reject directories/protected paths/ancestors of deny_write_globs,
-    // and escape glob metacharacters so `--out '*.toml'` can never widen ignore_globs!
+    // Pre-resolve and lock EVERY output path BEFORE spawning the untrusted child so that
+    // symlinked workspace aliases (e.g. `--workspace /tmp/link_ws --out /tmp/link_ws/sub/out.json`)
+    // can never be redirected to external host files by the child replacing `sub` with a symlink!
     let cwd_now = env::current_dir().unwrap_or_else(|_| workspace.clone());
     let base_ignore_set = snapshot::build_globset(&contract.effective_ignore_globs())?;
     let deny_write_set = if contract.ensures.deny_write_globs.is_empty() {
@@ -421,16 +437,10 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
     } else {
         Some(snapshot::build_globset(&contract.ensures.deny_write_globs)?)
     };
-    for opt_out in [
-        Some(&out_path),
-        summary_md_path.as_ref(),
-        pr_comment_path.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
+
+    let plan_output = |opt_out: &Path, contract: &mut Contract| -> Result<PlannedOutput, String> {
         let resolved_out = resolve_output_path_canonical(opt_out, &cwd_now)?;
-        if let Ok(rel) = resolved_out.strip_prefix(&workspace) {
+        let inside_workspace = if let Ok(rel) = resolved_out.strip_prefix(&workspace) {
             let Some(rel_raw) = rel.to_str() else {
                 return Err(format!(
                     "non-UTF-8 output path inside workspace is unsupported: {}",
@@ -471,8 +481,30 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
                     contract.ignore_globs.push(escaped);
                 }
             }
-        }
-    }
+            true
+        } else {
+            false
+        };
+        Ok(PlannedOutput {
+            raw: opt_out.to_path_buf(),
+            pre_resolved: resolved_out,
+            inside_workspace,
+        })
+    };
+
+    let planned_out = plan_output(&out_path, &mut contract)?;
+    let planned_md = summary_md_path
+        .as_deref()
+        .map(|p| plan_output(p, &mut contract))
+        .transpose()?;
+    let planned_pr = pr_comment_path
+        .as_deref()
+        .map(|p| plan_output(p, &mut contract))
+        .transpose()?;
+    let planned_ephem_pub = ephemeral_pubkey_out
+        .as_deref()
+        .map(|p| plan_output(p, &mut contract))
+        .transpose()?;
 
     let ignore_globs = contract.effective_ignore_globs();
     let pre_snapshot = snapshot_workspace(&workspace, &ignore_globs)?;
@@ -632,16 +664,20 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
 
     let json = serde_json::to_string_pretty(&receipt)
         .map_err(|e| format!("failed to serialize receipt JSON: {}", e))?;
-    write_output_file_nofollow(&out_path, &workspace, format!("{}\n", json).as_bytes())?;
+    write_output_file_nofollow(&planned_out, &cwd_now, &workspace, format!("{}\n", json).as_bytes())?;
 
-    if let Some(md_path) = summary_md_path {
-        let md = render_markdown_summary(&receipt);
-        write_output_file_nofollow(&md_path, &workspace, md.as_bytes())?;
+    if let (Some(planned_pub), Some(pub_txt)) = (&planned_ephem_pub, &ephemeral_pub_text) {
+        write_output_file_nofollow(planned_pub, &cwd_now, &workspace, pub_txt.as_bytes())?;
     }
 
-    if let Some(pr_path) = pr_comment_path {
+    if let Some(ref planned) = planned_md {
+        let md = render_markdown_summary(&receipt);
+        write_output_file_nofollow(planned, &cwd_now, &workspace, md.as_bytes())?;
+    }
+
+    if let Some(ref planned) = planned_pr {
         let pr_md = render_pr_comment(&receipt, comment_id.as_deref());
-        write_output_file_nofollow(&pr_path, &workspace, pr_md.as_bytes())?;
+        write_output_file_nofollow(planned, &cwd_now, &workspace, pr_md.as_bytes())?;
     }
 
     print_terminal_summary(&receipt, &out_path);
@@ -651,6 +687,12 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
     } else {
         Ok(2)
     }
+}
+
+struct PlannedOutput {
+    raw: PathBuf,
+    pre_resolved: PathBuf,
+    inside_workspace: bool,
 }
 
 /// Resolves an output path without allowing `..` to traverse through an existing symlink,
@@ -723,49 +765,55 @@ fn resolve_output_path_canonical(path: &Path, cwd_now: &Path) -> Result<PathBuf,
 }
 
 /// Writes an output file atomically via a fresh `O_CREAT|O_EXCL|O_NOFOLLOW` sibling temp file +
-/// `rename`, rejecting symlinks, parent symlinks inside workspace, and hardlinked targets (`nlink > 1`).
-/// Never truncates an existing inode in place (closes symlink AND hardlink overwrite attacks!).
-fn write_output_file_nofollow(path: &Path, workspace: &Path, data: &[u8]) -> Result<(), String> {
-    let cwd_now = env::current_dir().unwrap_or_else(|_| workspace.to_path_buf());
-    let resolved = resolve_output_path_canonical(path, &cwd_now)?;
+/// `rename`, locking against pre-run canonical target (prevents symlinked workspace-alias escapes!),
+/// rejecting symlinks, parent symlinks inside workspace, and hardlinked targets (`nlink > 1`).
+fn write_output_file_nofollow(
+    planned: &PlannedOutput,
+    cwd_now: &Path,
+    workspace: &Path,
+    data: &[u8],
+) -> Result<(), String> {
+    let post_resolved = resolve_output_path_canonical(&planned.raw, cwd_now)?;
+    if post_resolved != planned.pre_resolved {
+        return Err(format!(
+            "refusing to write output '{}': path target shifted during execution ({} -> {})",
+            planned.raw.display(),
+            planned.pre_resolved.display(),
+            post_resolved.display()
+        ));
+    }
+    let resolved = &planned.pre_resolved;
+    let inside_ws = planned.inside_workspace || resolved.starts_with(workspace);
 
-    // Also verify the raw lexical path didn't contain an in-workspace symlinked parent
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd_now.join(path)
-    };
-    let raw_norm = PathBuf::from(trace::normalize_lexical(&abs));
-    for candidate in [&raw_norm, &resolved] {
-        if let Ok(rel) = candidate.strip_prefix(workspace) {
-            let mut cur = workspace.to_path_buf();
-            if let Some(parent_rel) = rel.parent() {
-                for comp in parent_rel.components() {
-                    cur.push(comp.as_os_str());
-                    if let Ok(meta) = fs::symlink_metadata(&cur) {
-                        if meta.file_type().is_symlink() {
-                            return Err(format!(
-                                "refusing to write output through symlinked directory '{}'",
-                                cur.display()
-                            ));
-                        }
-                        if !meta.is_dir() {
-                            return Err(format!(
-                                "output parent '{}' exists and is not a directory",
-                                cur.display()
-                            ));
-                        }
-                    } else {
-                        fs::create_dir(&cur).map_err(|e| {
-                            format!("failed to create directory {}: {}", cur.display(), e)
-                        })?;
+    if inside_ws
+        && let Ok(rel) = resolved.strip_prefix(workspace)
+    {
+        let mut cur = workspace.to_path_buf();
+        if let Some(parent_rel) = rel.parent() {
+            for comp in parent_rel.components() {
+                cur.push(comp.as_os_str());
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "refusing to write output through symlinked directory '{}'",
+                            cur.display()
+                        ));
                     }
+                    if !meta.is_dir() {
+                        return Err(format!(
+                            "output parent '{}' exists and is not a directory",
+                            cur.display()
+                        ));
+                    }
+                } else {
+                    fs::create_dir(&cur).map_err(|e| {
+                        format!("failed to create directory {}: {}", cur.display(), e)
+                    })?;
                 }
             }
         }
     }
 
-    let inside_ws = resolved.starts_with(workspace);
     let parent = resolved
         .parent()
         .ok_or_else(|| format!("invalid output path '{}'", resolved.display()))?;
@@ -798,7 +846,7 @@ fn write_output_file_nofollow(path: &Path, workspace: &Path, data: &[u8]) -> Res
         }
         Ok(())
     };
-    check_dest(&resolved)?;
+    check_dest(resolved)?;
 
     // Write to a brand-new inode via O_CREAT|O_EXCL|O_NOFOLLOW and atomically rename into place
     // so an existing inode (even a hardlink) is NEVER truncated or mutated in place!
@@ -819,8 +867,8 @@ fn write_output_file_nofollow(path: &Path, workspace: &Path, data: &[u8]) -> Res
         f.write_all(data)
             .map_err(|e| format!("failed to write {}: {}", tmp_path.display(), e))?;
         drop(f);
-        check_dest(&resolved)?;
-        fs::rename(&tmp_path, &resolved).map_err(|e| {
+        check_dest(resolved)?;
+        fs::rename(&tmp_path, resolved).map_err(|e| {
             format!(
                 "failed to commit output {} -> {}: {}",
                 tmp_path.display(),
@@ -2080,6 +2128,72 @@ match_stdout_of = "ref"
         assert_eq!(
             trace::extract_loader_target_os(&argv),
             Some(OsString::from("/usr/bin/curl"))
+        );
+    }
+
+    #[test]
+    fn test_strace_abstract_unix_rename_symlink_and_nofollow_filename() {
+        let sample = r#"
+6001 bind(3, {sa_family=AF_UNIX, sun_path=@"rg_hidden_abs"}, 16) = 0
+6002 symlink("/tmp/ext_target", "a") = 0
+6003 rename("a", "b") = 0
+6004 truncate("b/victim.txt", 0) = 0
+6005 unlink("b") = 0
+6006 symlink("/tmp/ext_file", "AT_SYMLINK_NOFOLLOW") = 0
+6007 fchmodat(AT_FDCWD, "AT_SYMLINK_NOFOLLOW", 0666, 0) = 0
+"#;
+        let audit = trace::parse_strace_text(sample, Path::new("/workspace"));
+        assert!(
+            audit
+                .network_connects
+                .iter()
+                .any(|n| n == "AF_UNIX:@rg_hidden_abs"),
+            "strace abstract AF_UNIX @\"...\" must be caught: {:?}",
+            audit.network_connects
+        );
+        assert!(
+            audit
+                .external_writes
+                .iter()
+                .any(|w| w == "/tmp/ext_target/victim.txt"),
+            "strace renamed symlink must be tracked: {:?}",
+            audit.external_writes
+        );
+        assert!(
+            audit.external_writes.iter().any(|w| w == "/tmp/ext_file"),
+            "filename AT_SYMLINK_NOFOLLOW must not suppress follow_final: {:?}",
+            audit.external_writes
+        );
+    }
+
+    #[test]
+    fn test_elf64_rejects_unterminated_or_truncated_pt_dynamic() {
+        // PT_DYNAMIC with p_filesz=0, p_memsz=0 over a PT_LOAD containing DT_NEEDED without DT_NULL
+        let mut buf = vec![0u8; 64 + 56 * 2 + 16];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2;
+        buf[5] = 1;
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let blen = buf.len() as u64;
+        let p0 = 64;
+        buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        buf[p0 + 4..p0 + 8].copy_from_slice(&5u32.to_le_bytes());
+        buf[p0 + 32..p0 + 40].copy_from_slice(&blen.to_le_bytes());
+        buf[p0 + 40..p0 + 48].copy_from_slice(&4096u64.to_le_bytes());
+        let p1 = 64 + 56;
+        buf[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
+        buf[p1 + 8..p1 + 16].copy_from_slice(&176u64.to_le_bytes());
+        buf[p1 + 16..p1 + 24].copy_from_slice(&176u64.to_le_bytes());
+        // p_filesz = 0, p_memsz = 0 (truncated!), slot 0 = DT_NEEDED(1, 99), no DT_NULL
+        buf[176..184].copy_from_slice(&1u64.to_le_bytes());
+        buf[184..192].copy_from_slice(&99u64.to_le_bytes());
+        assert!(
+            elf::inspect_elf64_bytes("no_dtnull.elf", &buf).is_err(),
+            "PT_DYNAMIC without DT_NULL must fail closed"
         );
     }
 }
